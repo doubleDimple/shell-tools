@@ -7,8 +7,28 @@ CONFIG_FILE="$BASE_DIR/mfa-start.yml"
 PASSWORD_FILE="$BASE_DIR/.mfa-password"
 
 # 下载链接配置
-JAR_DOWNLOAD_URL="https://github.com/doubleDimple/mfa-start/releases/latest/download/mfa-start-release.jar"
+# release 资产名是 mfa-start-{tag}.jar, 不是 mfa-start-release.jar
+# /releases/latest/download/mfa-start-release.jar 会 302 到不存在的文件 → 404
+MFA_REPO="doubleDimple/mfa-start"
 CONFIG_DOWNLOAD_URL="https://raw.githubusercontent.com/doubleDimple/shell-tools/master/mfa-start.yml"
+
+resolve_jar_url() {
+    local json tag
+    if command -v curl >/dev/null 2>&1; then
+        json=$(curl -fsSL "https://api.github.com/repos/${MFA_REPO}/releases/latest")
+    elif command -v wget >/dev/null 2>&1; then
+        json=$(wget -qO- "https://api.github.com/repos/${MFA_REPO}/releases/latest")
+    else
+        echo "Error: need curl or wget" >&2
+        return 1
+    fi
+    tag=$(echo "$json" | grep -o '"tag_name": *"[^"]*"' | head -1 | cut -d'"' -f4)
+    if [ -z "$tag" ]; then
+        echo "Error: cannot resolve latest release tag" >&2
+        return 1
+    fi
+    echo "https://github.com/${MFA_REPO}/releases/download/${tag}/mfa-start-${tag}.jar"
+}
 
 # 创建基础目录
 create_base_dir() {
@@ -25,17 +45,22 @@ generate_password() {
 
 # 下载JAR包
 download_jar() {
+    local url rc
     echo "Downloading latest JAR package..."
+    url=$(resolve_jar_url) || return 1
+    echo "URL: $url"
     if command -v wget >/dev/null 2>&1; then
-        wget -O "$JAR_PATH.tmp" "$JAR_DOWNLOAD_URL"
+        wget -O "$JAR_PATH.tmp" "$url"
+        rc=$?
     elif command -v curl >/dev/null 2>&1; then
-        curl -L -o "$JAR_PATH.tmp" "$JAR_DOWNLOAD_URL"
+        curl -fL -o "$JAR_PATH.tmp" "$url"
+        rc=$?
     else
         echo "Error: Neither wget nor curl is available for downloading"
         return 1
     fi
 
-    if [ $? -eq 0 ] && [ -f "$JAR_PATH.tmp" ]; then
+    if [ "$rc" -eq 0 ] && [ -f "$JAR_PATH.tmp" ] && [ -s "$JAR_PATH.tmp" ]; then
         mv "$JAR_PATH.tmp" "$JAR_PATH"
         echo "JAR package downloaded successfully"
         return 0

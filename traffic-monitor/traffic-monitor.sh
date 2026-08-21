@@ -829,31 +829,95 @@ tg_redact() {
   printf '%s' "$s"
 }
 
-# 构造 API URL：Token 中的 : 编码为 %3A，并配合 curl -g，避免
-# “bad range specification”（部分 curl 把 : 当范围/鉴权分隔符误解析）
+# 构造 API URL（Token 保持原始冒号，Telegram 不接受 %3A 编码路径 → 会 404）
 tg_api_url() {
   local method="${1:-}"
-  local tok enc
+  local tok
   tok="$(tg_normalize_token "${TG_BOT_TOKEN:-}")"
   [[ -n "$tok" && -n "$method" ]] || return 1
-  enc="${tok//:/%3A}"
-  printf 'https://api.telegram.org/bot%s/%s' "$enc" "$method"
+  printf 'https://api.telegram.org/bot%s/%s' "$tok" "$method"
 }
 
-# 统一 curl 调用 Telegram API
+# 统一调用 Telegram API
+# 说明：部分 curl 对 --url / 参数顺序敏感，会把 token 里的 : 报成 bad range。
+# 这里与手工可用的写法对齐：curl -g [opts...] -- "https://.../botTOKEN/method"
 tg_curl() {
   local method="$1"; shift
   local url
   url="$(tg_api_url "$method")" || return 1
-  # -g/--globoff：关闭 [] 等 glob；--url 明确 URL 位置
-  curl -gsS --url "$url" "$@"
+  # -g: 关闭 URL glob；-- 之后是 URL，避免被当成选项
+  curl -sS -g "$@" -- "$url"
+}
+
+# python3 回退（curl 异常时），POST application/x-www-form-urlencoded
+# 用法: tg_curl_py METHOD key=value key=value ...
+tg_curl_py() {
+  local method="$1"; shift
+  local tok
+  tok="$(tg_normalize_token "${TG_BOT_TOKEN:-}")"
+  [[ -n "$tok" && -n "$method" ]] || return 1
+  TG_BOT_TOKEN="$tok" TG_API_METHOD="$method" python3 - "$@" <<'PY'
+import os, sys, urllib.parse, urllib.request
+token = os.environ["TG_BOT_TOKEN"]
+method = os.environ["TG_API_METHOD"]
+url = f"https://api.telegram.org/bot{token}/{method}"
+pairs = []
+for a in sys.argv[1:]:
+    if "=" not in a:
+        continue
+    k, v = a.split("=", 1)
+    pairs.append((k, v))
+data = urllib.parse.urlencode(pairs).encode()
+req = urllib.request.Request(url, data=data, method="POST")
+try:
+    with urllib.request.urlopen(req, timeout=60) as r:
+        sys.stdout.write(r.read().decode())
+except Exception as e:
+    # 尽量吐出 body
+    if hasattr(e, "read"):
+        try:
+            sys.stdout.write(e.read().decode())
+            sys.exit(0)
+        except Exception:
+            pass
+    sys.stderr.write(str(e))
+    sys.exit(1)
+PY
+}
+
+# 带自动回退的 API 调用：优先 curl，失败且像 URL 解析问题时用 python
+# 额外参数原样传给 curl；若要用 py 回退，调用方走 tg_api_post
+tg_api_post() {
+  local method="$1"; shift
+  # 其余参数为 curl 的 --data-urlencode 形式: --data-urlencode "k=v"
+  local url resp ec=0
+  url="$(tg_api_url "$method")" || return 1
+
+  resp=$(curl -sS -g -m 30 -X POST "$@" -- "$url" 2>&1) || ec=$?
+  if (( ec == 0 )) && [[ -n "$resp" ]] && ! echo "$resp" | grep -q 'bad range specification'; then
+    printf '%s' "$resp"
+    return 0
+  fi
+
+  # 从 --data-urlencode "k=v" 抽出 k=v 给 python
+  local -a py_args=()
+  local a kvs
+  while [[ $# -gt 0 ]]; do
+    a="$1"; shift
+    if [[ "$a" == "--data-urlencode" && $# -gt 0 ]]; then
+      kvs="$1"; shift
+      py_args+=("$kvs")
+    fi
+  done
+  log WARN "curl 调用 TG 异常(ec=${ec})，改用 python3 回退: $(tg_redact "${resp:-}")"
+  tg_curl_py "$method" "${py_args[@]}"
 }
 
 # 去掉旧版常驻 Reply Keyboard
 tg_remove_reply_keyboard() {
   local chat_id="${1:-$TG_CHAT_ID}"
   [[ -z "$TG_BOT_TOKEN" || -z "$chat_id" ]] && return 0
-  tg_curl sendMessage -m 10 -X POST \
+  tg_api_post sendMessage \
     --data-urlencode "chat_id=${chat_id}" \
     --data-urlencode "text=⌨️ 已切换为消息内菜单（旧底部键盘已移除）" \
     --data-urlencode "reply_markup={\"remove_keyboard\":true}" \
@@ -872,7 +936,6 @@ tg_api_send() {
   [[ -z "$TG_BOT_TOKEN" || -z "$chat_id" ]] && return 1
 
   local args=(
-    -m 15 -X POST
     --data-urlencode "chat_id=${chat_id}"
     --data-urlencode "text=${text}"
     --data-urlencode "parse_mode=${parse_mode}"
@@ -882,8 +945,8 @@ tg_api_send() {
     args+=(--data-urlencode "reply_markup=${markup}")
   fi
   local resp
-  resp=$(tg_curl sendMessage "${args[@]}" 2>&1) || {
-    log ERROR "TG send 失败: $(tg_redact "$resp")"
+  resp=$(tg_api_post sendMessage "${args[@]}") || {
+    log ERROR "TG send 失败: $(tg_redact "${resp:-}")"
     return 1
   }
   if tg_ok "$resp"; then
@@ -898,7 +961,6 @@ tg_api_send() {
 tg_api_edit() {
   local chat_id="$1" msg_id="$2" text="$3" markup="${4:-}"
   local args=(
-    -m 15 -X POST
     --data-urlencode "chat_id=${chat_id}"
     --data-urlencode "message_id=${msg_id}"
     --data-urlencode "text=${text}"
@@ -909,7 +971,7 @@ tg_api_edit() {
     args+=(--data-urlencode "reply_markup=${markup}")
   fi
   local resp
-  resp=$(tg_curl editMessageText "${args[@]}" 2>&1) || true
+  resp=$(tg_api_post editMessageText "${args[@]}") || true
   # 内容未变时 API 报错，忽略
   tg_ok "$resp" && return 0
   echo "$resp" | grep -q 'message is not modified' && return 0
@@ -921,11 +983,10 @@ tg_answer_cb() {
   local cb_id="$1"
   local text="${2:-}"
   local args=(
-    -m 10 -X POST
     --data-urlencode "callback_query_id=${cb_id}"
   )
   [[ -n "$text" ]] && args+=(--data-urlencode "text=${text}" --data-urlencode "show_alert=false")
-  tg_curl answerCallbackQuery "${args[@]}" >/dev/null 2>&1 || true
+  tg_api_post answerCallbackQuery "${args[@]}" >/dev/null 2>&1 || true
 }
 
 # 告警/报告用的发送（尊重 TG_ENABLED）
@@ -970,7 +1031,7 @@ tg_set_commands() {
   else
     cmds='[{"command":"start","description":"打开主菜单"},{"command":"menu","description":"打开主菜单"},{"command":"status","description":"流量状态"},{"command":"config","description":"配置中心"},{"command":"help","description":"帮助"}]'
   fi
-  tg_curl setMyCommands -m 10 -X POST \
+  tg_api_post setMyCommands \
     --data-urlencode "commands=${cmds}" >/dev/null 2>&1 || true
 }
 
@@ -1967,16 +2028,35 @@ tg_poll_once() {
   TG_BOT_TOKEN="$(tg_normalize_token "${TG_BOT_TOKEN:-}")"
   [[ -n "$TG_BOT_TOKEN" ]] || return 0
 
-  local offset
+  local offset url
   offset="$(tg_load_offset)"
+  offset="$(sanitize_uint "${offset:-0}" 0 0)"
+  url="$(tg_api_url getUpdates)" || return 1
   local resp
-  resp=$(tg_curl getUpdates -m $((timeout + 10)) -X POST \
+
+  # 优先 GET（与手工 curl 可用方式一致）；-G 把 data 变成 query
+  # -g 关 glob；-- 后跟 URL，避免 token 中的 : 被误解析
+  resp=$(curl -sS -g -m $((timeout + 15)) -G \
     --data-urlencode "offset=${offset}" \
     --data-urlencode "timeout=${timeout}" \
-    --data-urlencode 'allowed_updates=["message","callback_query"]' 2>&1) || {
-    log ERROR "getUpdates 失败: $(tg_redact "$resp")"
+    --data-urlencode 'allowed_updates=["message","callback_query"]' \
+    -- "$url" 2>&1) || true
+
+  if echo "$resp" | grep -qE 'bad range specification|^curl:'; then
+    log WARN "getUpdates curl 异常，python 回退: $(tg_redact "$resp")"
+    resp=""
+  fi
+  if [[ -z "$resp" ]] || ! echo "$resp" | grep -q '"ok"'; then
+    # python 短轮询（timeout=0，避免长阻塞）
+    resp=$(tg_curl_py getUpdates "offset=${offset}" "timeout=0" 2>&1) || {
+      log ERROR "getUpdates 失败: $(tg_redact "$resp")"
+      return 1
+    }
+  fi
+  if ! echo "$resp" | grep -q '"ok"'; then
+    log ERROR "getUpdates 响应异常: $(tg_redact "$resp")"
     return 1
-  }
+  fi
 
   local line kind uid chat_id max_uid
   max_uid=$offset
