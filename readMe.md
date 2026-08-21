@@ -68,3 +68,15 @@ bash <(curl -fsSL https://raw.githubusercontent.com/doubleDimple/shell-tools/mas
 ```
 
 目录：[`traffic-monitor/`](./traffic-monitor/)
+
+## 🔑 ssh-setup · 一键 SSH 免密配置
+
+生成/复用 ed25519 密钥，拷贝公钥到目标机，写入 `~/.ssh/config` 别名；支持跳板机（ProxyJump）。
+
+一键运行：
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/doubleDimple/shell-tools/master/ssh-setup/ssh-setup.sh)
+```
+
+目录：[`ssh-setup/`](./ssh-setup/)
