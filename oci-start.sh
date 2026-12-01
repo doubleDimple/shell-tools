@@ -4,8 +4,9 @@
 # 描述: OCI-Start 应用的启动/停止/管理脚本，支持自定义端口和公网IP显示。
 # 用法: ./oci-start.sh {start|stop|restart|status|update|uninstall} [-p <port>]
 # 示例:
-#   启动到默认端口 9856: ./oci-start.sh start
+#   启动到随机端口 (3001-9855): ./oci-start.sh start
 #   启动到自定义端口 30998: ./oci-start.sh start -p 30998
+#   重启并自动跟随上次端口: ./oci-start.sh restart
 #   重启到新端口 8080: ./oci-start.sh restart -p 8080
 
 RED='\033[0;31m'
@@ -16,8 +17,10 @@ PURPLE='\033[0;35m'
 CYAN='\033[0;36m'
 NC='\033[0m'
 
-DEFAULT_PORT=9856
-CUSTOM_PORT=$DEFAULT_PORT # 初始值是默认值
+PORT_MIN=3001
+PORT_MAX=9855
+CUSTOM_PORT=""
+PORT_SPECIFIED=false
 
 log_info() {
     echo -e "${GREEN}[INFO]${NC} $1"
@@ -40,10 +43,89 @@ SCRIPT_REAL_DIR=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
 JAR_PATH="/root/oci-start/oci-start-release.jar"
 LOG_FILE="/dev/null"
 JAR_DIR="$(dirname "$JAR_PATH")"
+PORT_FILE="${JAR_DIR}/.last_port"
 SCRIPT_PATH=$(readlink -f "$0")
 SYMLINK_PATH="/usr/local/bin/oci-start"
 
 JVM_OPTS="-XX:+UseG1GC"
+
+is_port_in_use() {
+    local port="$1"
+    if command -v ss &> /dev/null; then
+        ss -tuln 2>/dev/null | grep -qE ":${port}([[:space:]]|$)"
+    elif command -v netstat &> /dev/null; then
+        netstat -tuln 2>/dev/null | grep -qE ":${port}([[:space:]]|$)"
+    elif command -v lsof &> /dev/null; then
+        lsof -i ":${port}" -sTCP:LISTEN &> /dev/null
+    else
+        return 1
+    fi
+}
+
+generate_random_port() {
+    local range=$((PORT_MAX - PORT_MIN + 1))
+    local port=""
+    local max_attempts=50
+    local attempt=0
+
+    while [ $attempt -lt $max_attempts ]; do
+        if command -v shuf &> /dev/null; then
+            port=$(shuf -i "${PORT_MIN}-${PORT_MAX}" -n 1)
+        else
+            port=$(( (RANDOM % range) + PORT_MIN ))
+        fi
+
+        if ! is_port_in_use "$port"; then
+            echo "$port"
+            return 0
+        fi
+        attempt=$((attempt + 1))
+    done
+
+    echo "$port"
+}
+
+get_running_port() {
+    if pgrep -f "$JAR_PATH" > /dev/null; then
+        local pid=$(pgrep -f "$JAR_PATH" | head -n 1)
+        local running_port=$(ps -p "$pid" -o args= | grep -o 'server\.port=[0-9]*' | cut -d '=' -f 2)
+        if [ -n "$running_port" ] && [ "$running_port" -eq "$running_port" ] 2>/dev/null; then
+            echo "$running_port"
+            return 0
+        fi
+    fi
+}
+
+save_last_port() {
+    local port="$1"
+    if [ -n "$port" ]; then
+        mkdir -p "$JAR_DIR"
+        echo "$port" > "$PORT_FILE"
+    fi
+}
+
+read_last_port() {
+    if [ -f "$PORT_FILE" ]; then
+        local port=$(tr -d '[:space:]' < "$PORT_FILE")
+        if [ -n "$port" ] && [ "$port" -eq "$port" ] 2>/dev/null && [ "$port" -ge 1 ] && [ "$port" -le 65535 ]; then
+            echo "$port"
+            return 0
+        fi
+    fi
+}
+
+get_last_port() {
+    local port=$(get_running_port)
+    if [ -n "$port" ]; then
+        echo "$port"
+        return 0
+    fi
+    port=$(read_last_port)
+    if [ -n "$port" ]; then
+        echo "$port"
+        return 0
+    fi
+}
 
 
 is_china_network() {
@@ -282,6 +364,11 @@ start() {
         exit 0
     fi
 
+    if [ -z "$CUSTOM_PORT" ]; then
+        CUSTOM_PORT=$(generate_random_port)
+        log_info "未指定端口，已随机生成端口: $CUSTOM_PORT"
+    fi
+
     log_info "正在启动应用 (端口: $CUSTOM_PORT)..."
 
     # 使用当前的 $CUSTOM_PORT 启动应用
@@ -289,6 +376,7 @@ start() {
 
     sleep 3
     if pgrep -f "$JAR_PATH" > /dev/null; then
+        save_last_port "$CUSTOM_PORT"
         log_success "应用启动成功"
 
         IP=$(get_public_ip)
@@ -355,27 +443,23 @@ restart() {
         exit 1
     }
 
-    # --- 新增逻辑：自动继承旧端口 ---
-    if pgrep -f "$JAR_PATH" > /dev/null; then
-        # 1. 获取当前运行的进程PID (取第一个)
-        local pid=$(pgrep -f "$JAR_PATH" | head -n 1)
-
-        # 2. 从进程启动命令中提取 server.port 的值
-        # ps -p <pid> -o args= 会输出完整的启动命令
-        local running_port=$(ps -p "$pid" -o args= | grep -o 'server\.port=[0-9]*' | cut -d '=' -f 2)
-
-        # 3. 判断：如果获取到了旧端口，且用户本次没有通过 -p 指定新端口(即 CUSTOM_PORT 仍为默认值)
-        # 那么就强制将端口变量修改为旧端口
-        if [ -n "$running_port" ]; then
-            if [ "$CUSTOM_PORT" -eq "$DEFAULT_PORT" ]; then
-                log_info "检测到上次运行端口为: $running_port，将继承该端口进行重启..."
-                CUSTOM_PORT=$running_port
-            else
-                log_info "检测到上次运行端口为: $running_port，但用户指定了新端口: $CUSTOM_PORT，将使用新端口。"
-            fi
+    # --- 自动继承上次端口 (优先从运行中的进程读取，其次从端口记录文件读取) ---
+    local last_port=$(get_last_port)
+    if [ "$PORT_SPECIFIED" = false ]; then
+        if [ -n "$last_port" ]; then
+            log_info "检测到上次运行端口为: $last_port，将跟随该端口进行重启..."
+            CUSTOM_PORT="$last_port"
+        else
+            CUSTOM_PORT=$(generate_random_port)
+            log_info "未检测到上次运行端口，已随机生成端口: $CUSTOM_PORT"
+        fi
+    else
+        if [ -n "$last_port" ]; then
+            log_info "检测到上次运行端口为: $last_port，但用户指定了新端口: $CUSTOM_PORT，将使用新端口。"
+        else
+            log_info "将使用用户指定端口: $CUSTOM_PORT 进行重启。"
         fi
     fi
-    # --- 新增逻辑结束 ---
 
     check_java
     check_websockify
@@ -396,7 +480,12 @@ status() {
     create_symlink
 
     if pgrep -f "$JAR_PATH" > /dev/null; then
-        log_success "应用正在运行"
+        local running_port=$(get_running_port)
+        if [ -n "$running_port" ]; then
+            log_success "应用正在运行 (端口: $running_port)"
+        else
+            log_success "应用正在运行"
+        fi
     else
         log_error "应用未运行"
     fi
@@ -414,9 +503,12 @@ update_latest() {
 
     # === 在停止服务前，先记录当前端口 ===
     local PREVIOUS_PORT=""
-    if pgrep -f "$JAR_PATH" > /dev/null; then
-        local pid=$(pgrep -f "$JAR_PATH" | head -n 1)
-        PREVIOUS_PORT=$(ps -p "$pid" -o args= | grep -o 'server\.port=[0-9]*' | cut -d '=' -f 2)
+    if [ "$PORT_SPECIFIED" = false ]; then
+        if [ "$COMMAND" = "update" ]; then
+            PREVIOUS_PORT=$(get_last_port)
+        else
+            PREVIOUS_PORT=$(get_running_port)
+        fi
         if [ -n "$PREVIOUS_PORT" ]; then
             log_info "检测到当前运行端口为: $PREVIOUS_PORT，更新后将维持该端口。"
         fi
@@ -535,7 +627,7 @@ update_latest() {
             log_success "JAR包更新完成，版本：${latest_version}"
             log_info "启动新版本..."
 
-            if [ -n "$PREVIOUS_PORT" ]; then
+            if [ "$PORT_SPECIFIED" = false ] && [ -n "$PREVIOUS_PORT" ]; then
                 CUSTOM_PORT=$PREVIOUS_PORT
             fi
 
@@ -642,6 +734,7 @@ uninstall() {
     fi
 
     [ -f "$JAR_PATH" ] && rm -f "$JAR_PATH"
+    [ -f "$PORT_FILE" ] && rm -f "$PORT_FILE"
 
     find "$JAR_DIR" -name "*.bak" -o -name "*.backup" -o -name "*.temp" -o -name "*.log" -delete 2>/dev/null
 
@@ -683,6 +776,7 @@ parse_args() {
             # 检查范围
             if [ "$next_arg" -ge 1 ] && [ "$next_arg" -le 65535 ]; then
                 CUSTOM_PORT="$next_arg"
+                PORT_SPECIFIED=true
                 return 0 # 找到端口并设置，直接退出函数
             else
                 log_error "端口参数无效: $next_arg。请提供一个1到65535之间的数字。"
@@ -695,8 +789,8 @@ parse_args() {
 
 COMMAND=$1
 
-# 步骤 1: 解析命令行参数。如果提供了 -p，会覆盖默认端口。
-if [ "$COMMAND" = "start" ] || [ "$COMMAND" = "restart" ]; then
+# 步骤 1: 解析命令行参数。如果提供了 -p，会使用指定端口。
+if [ "$COMMAND" = "start" ] || [ "$COMMAND" = "restart" ] || [ "$COMMAND" = "update" ]; then
     # 只解析命令之后的参数 (shift 一次)
     parse_args "${@:2}"
 fi

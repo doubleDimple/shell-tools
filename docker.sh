@@ -3,22 +3,26 @@
 # =========================================================
 # 作者: doubleDimple
 # 项目: OCI-Start Docker 管理脚本
-# 版本: v1.2
-# 描述: 一键部署、更新、卸载 OCI-Start 应用
+# 版本: v1.3
+# 描述: 一键部署、重启、更新、卸载 OCI-Start 应用
 #
 # --- 使用步骤 ---
 # 1. 下载脚本并赋予权限:
 #    chmod +x docker.sh
 #
-# 2. 安装应用 (默认端口 9856):
+# 2. 安装应用 (不指定端口则随机生成 3001-9855 端口):
 #    ./docker.sh install
 #    或者指定端口:
 #    ./docker.sh install -p 8080
 #
-# 3. 更新应用 (自动保留数据):
+# 3. 重启应用 (默认自动跟随上次端口，也可指定新端口):
+#    ./docker.sh restart
+#    ./docker.sh restart -p 8080
+#
+# 4. 更新应用 (自动保留数据及端口):
 #    ./docker.sh update
 #
-# 4. 卸载应用 (保留脚本本身):
+# 5. 卸载应用 (保留脚本本身):
 #    ./docker.sh uninstall
 # =========================================================
 
@@ -34,8 +38,9 @@ APP_CONTAINER_NAME="oci-start"
 SCRIPT_PATH=$(realpath "$0")
 SYMLINK_PATH="/usr/local/bin/oci-start-docker"
 
-DEFAULT_PORT=9856
-CUSTOM_PORT=$DEFAULT_PORT
+PORT_MIN=3001
+PORT_MAX=9855
+CUSTOM_PORT=""
 PORT_SPECIFIED=false
 
 log_info() {
@@ -104,10 +109,69 @@ parse_args() {
     return 0
 }
 
+is_port_in_use() {
+    local port="$1"
+    if command -v ss &> /dev/null; then
+        ss -tuln 2>/dev/null | grep -qE ":${port}([[:space:]]|$)"
+    elif command -v netstat &> /dev/null; then
+        netstat -tuln 2>/dev/null | grep -qE ":${port}([[:space:]]|$)"
+    elif command -v lsof &> /dev/null; then
+        lsof -i ":${port}" -sTCP:LISTEN &> /dev/null
+    else
+        return 1
+    fi
+}
+
+generate_random_port() {
+    local range=$((PORT_MAX - PORT_MIN + 1))
+    local port=""
+    local max_attempts=50
+    local attempt=0
+
+    while [ $attempt -lt $max_attempts ]; do
+        if command -v shuf &> /dev/null; then
+            port=$(shuf -i "${PORT_MIN}-${PORT_MAX}" -n 1)
+        else
+            port=$(( (RANDOM % range) + PORT_MIN ))
+        fi
+
+        if ! is_port_in_use "$port"; then
+            echo "$port"
+            return 0
+        fi
+        attempt=$((attempt + 1))
+    done
+
+    echo "$port"
+}
+
+get_port_file() {
+    echo "${APP_DIR}/.last_port"
+}
+
+save_last_port() {
+    local port="$1"
+    if [ -n "$port" ]; then
+        mkdir -p "$APP_DIR"
+        echo "$port" > "$(get_port_file)"
+    fi
+}
+
+read_last_port() {
+    local port_file="$(get_port_file)"
+    if [ -f "$port_file" ]; then
+        local port=$(tr -d '[:space:]' < "$port_file")
+        if [ -n "$port" ] && [ "$port" -eq "$port" ] 2>/dev/null && [ "$port" -ge 1 ] && [ "$port" -le 65535 ]; then
+            echo "$port"
+            return 0
+        fi
+    fi
+}
+
 get_container_port() {
-    if docker ps --format '{{.Names}}' | grep -q "^${APP_CONTAINER_NAME}$"; then
+    if docker ps -a --format '{{.Names}}' | grep -q "^${APP_CONTAINER_NAME}$"; then
         local env_port=$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$APP_CONTAINER_NAME" | grep "^SERVER_PORT=" | cut -d= -f2)
-        
+
         if [ -n "$env_port" ] && [ "$env_port" -eq "$env_port" ] 2>/dev/null; then
             echo "$env_port"
         fi
@@ -288,24 +352,8 @@ remove_container() {
     return 1
 }
 
-deploy_app() {
-    log_info "部署应用 (端口: $CUSTOM_PORT)..."
-
-    if docker ps -a | grep -q "$APP_CONTAINER_NAME"; then
-        log_info "清理旧容器..."
-        if ! remove_container "$APP_CONTAINER_NAME"; then
-            return 1
-        fi
-        sleep 2
-    fi
-
-    log_info "拉取镜像 lovele/oci-start:latest..."
-    if ! docker pull lovele/oci-start:latest; then
-        return 1
-    fi
-
-    log_info "启动容器..."
-    if docker run -d \
+start_container() {
+    docker run -d \
         --name "$APP_CONTAINER_NAME" \
         -p "${CUSTOM_PORT}:${CUSTOM_PORT}" \
         -v "$APP_DIR/data:/oci-start/data" \
@@ -319,20 +367,120 @@ deploy_app() {
         -e LOG_HOME=/oci-start/logs \
         --network host \
         --restart always \
-        lovele/oci-start:latest; then
+        lovele/oci-start:latest
+}
+
+deploy_app() {
+    if [ "$PORT_SPECIFIED" = false ]; then
+        CUSTOM_PORT=$(generate_random_port)
+        log_info "未指定端口，已随机生成端口: $CUSTOM_PORT"
+    fi
+
+    log_info "部署应用 (端口: $CUSTOM_PORT)..."
+
+    if docker ps -a --format '{{.Names}}' | grep -q "^${APP_CONTAINER_NAME}$"; then
+        log_info "清理旧容器..."
+        if ! remove_container "$APP_CONTAINER_NAME"; then
+            return 1
+        fi
+        sleep 2
+    fi
+
+    log_info "拉取镜像 lovele/oci-start:latest..."
+    if ! docker pull lovele/oci-start:latest; then
+        return 1
+    fi
+
+    log_info "启动容器..."
+    if start_container; then
 
         log_success "部署成功"
         sleep 5
 
-        if ! docker ps | grep -q "$APP_CONTAINER_NAME"; then
+        if ! docker ps --format '{{.Names}}' | grep -q "^${APP_CONTAINER_NAME}$"; then
             docker logs "$APP_CONTAINER_NAME"
             return 1
         fi
 
+        save_last_port "$CUSTOM_PORT"
         local PUBLIC_IP=$(get_public_ip)
         echo -e "${CYAN}访问地址: ${NC}http://${PUBLIC_IP}:${CUSTOM_PORT}"
         return 0
     else
+        return 1
+    fi
+}
+
+restart() {
+    create_symlink
+    log_info "开始重启..."
+
+    if ! docker ps -a --format '{{.Names}}' | grep -q "^${APP_CONTAINER_NAME}$"; then
+        log_error "未找到容器，请先执行 install 安装"
+        return 1
+    fi
+
+    local CONTAINER_PORT=$(get_container_port)
+    local OLD_PORT="$CONTAINER_PORT"
+    if [ -z "$OLD_PORT" ]; then
+        OLD_PORT=$(read_last_port)
+    fi
+
+    if [ "$PORT_SPECIFIED" = false ]; then
+        if [ -n "$CONTAINER_PORT" ]; then
+            CUSTOM_PORT="$CONTAINER_PORT"
+            log_info "检测到上次运行端口: $CUSTOM_PORT，将跟随该端口重启容器..."
+            if docker restart "$APP_CONTAINER_NAME" >/dev/null 2>&1; then
+                sleep 5
+                if docker ps --format '{{.Names}}' | grep -q "^${APP_CONTAINER_NAME}$"; then
+                    save_last_port "$CUSTOM_PORT"
+                    log_success "重启成功"
+                    local PUBLIC_IP=$(get_public_ip)
+                    echo -e "${CYAN}访问地址: ${NC}http://${PUBLIC_IP}:${CUSTOM_PORT}"
+                    return 0
+                else
+                    docker logs "$APP_CONTAINER_NAME"
+                    return 1
+                fi
+            else
+                log_error "重启容器失败"
+                return 1
+            fi
+        elif [ -n "$OLD_PORT" ]; then
+            CUSTOM_PORT="$OLD_PORT"
+            log_info "检测到上次记录端口: $CUSTOM_PORT，将跟随该端口重新创建容器..."
+        else
+            CUSTOM_PORT=$(generate_random_port)
+            log_info "未检测到上次运行端口，已随机生成端口: $CUSTOM_PORT"
+        fi
+    else
+        if [ -n "$OLD_PORT" ]; then
+            log_info "检测到上次运行端口: $OLD_PORT，将使用新指定端口: $CUSTOM_PORT 重新创建容器..."
+        else
+            log_info "将使用指定端口: $CUSTOM_PORT 重新创建容器..."
+        fi
+    fi
+
+    if ! remove_container "$APP_CONTAINER_NAME"; then
+        return 1
+    fi
+
+    sleep 2
+
+    if start_container; then
+        sleep 5
+        if docker ps --format '{{.Names}}' | grep -q "^${APP_CONTAINER_NAME}$"; then
+            save_last_port "$CUSTOM_PORT"
+            log_success "重启成功"
+            local PUBLIC_IP=$(get_public_ip)
+            echo -e "${CYAN}访问地址: ${NC}http://${PUBLIC_IP}:${CUSTOM_PORT}"
+            return 0
+        else
+            docker logs "$APP_CONTAINER_NAME"
+            return 1
+        fi
+    else
+        log_error "重启容器失败"
         return 1
     fi
 }
@@ -377,6 +525,7 @@ uninstall() {
 
     log_info "正在清理运行日志..."
     rm -rf "${app_dir}/logs"
+    rm -f "$(get_port_file)"
 
     # 如果有备份，还原备份，但不要删除 app_dir 目录本身，防止删除了脚本
     if [ -d "${temp_data_dir}" ]; then
@@ -444,9 +593,15 @@ update() {
 
     if [ "$PORT_SPECIFIED" = false ]; then
         local OLD_PORT=$(get_container_port)
+        if [ -z "$OLD_PORT" ]; then
+            OLD_PORT=$(read_last_port)
+        fi
         if [ -n "$OLD_PORT" ]; then
-            CUSTOM_PORT=$OLD_PORT
+            CUSTOM_PORT="$OLD_PORT"
             log_info "检测到当前运行端口: $CUSTOM_PORT"
+        else
+            CUSTOM_PORT=$(generate_random_port)
+            log_info "未检测到上次运行端口，已随机生成端口: $CUSTOM_PORT"
         fi
     fi
 
@@ -474,26 +629,13 @@ update() {
 
     sleep 3
 
-    if docker run -d \
-        --name "$APP_CONTAINER_NAME" \
-        -p "${CUSTOM_PORT}:${CUSTOM_PORT}" \
-        -v "$APP_DIR/data:/oci-start/data" \
-        -v "$APP_DIR/logs:/oci-start/logs" \
-        -v "$APP_DIR/docker.sh:/oci-start/docker.sh" \
-        -v /var/run/docker.sock:/var/run/docker.sock \
-        -v /usr/bin/docker:/usr/bin/docker \
-        -e SERVER_PORT="${CUSTOM_PORT}" \
-        -e OCI_APP_DIR=/oci-start \
-        -e DATA_PATH=/oci-start/data \
-        -e LOG_HOME=/oci-start/logs \
-        --network host \
-        --restart always \
-        lovele/oci-start:latest; then
+    if start_container; then
 
         log_success "更新成功"
         sleep 5
 
-        if docker ps | grep -q "$APP_CONTAINER_NAME"; then
+        if docker ps --format '{{.Names}}' | grep -q "^${APP_CONTAINER_NAME}$"; then
+            save_last_port "$CUSTOM_PORT"
             if [ -n "$old_image_id" ] && [ "$old_image_id" != "$new_image_id" ]; then
                 log_info "清理旧版本镜像..."
                 docker rmi "$old_image_id" >/dev/null 2>&1 || true
@@ -513,8 +655,9 @@ update() {
 
 show_help() {
     echo -e "${YELLOW}使用方法:${NC}"
-    echo -e "  $0 install [-p <port>]  - 安装应用"
-    echo -e "  $0 update               - 更新应用"
+    echo -e "  $0 install [-p <port>]  - 安装并启动应用 (不指定端口则随机生成 3001-9855)"
+    echo -e "  $0 restart [-p <port>]  - 重启应用 (默认跟随上次端口)"
+    echo -e "  $0 update [-p <port>]   - 更新应用 (默认跟随上次端口)"
     echo -e "  $0 uninstall            - 卸载应用"
 }
 
@@ -531,7 +674,7 @@ main() {
     install_websockify
 
     case "$1" in
-        "install")
+        "install"|"start")
             create_symlink
             create_app_structure
             deploy_app
@@ -540,6 +683,9 @@ main() {
             else
                 exit 1
             fi
+            ;;
+        "restart")
+            restart
             ;;
         "uninstall")
             uninstall
