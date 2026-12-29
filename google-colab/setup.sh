@@ -493,7 +493,10 @@ install_aider() {
 
 sync_launcher() {
     mkdir -p "$CONFIG_DIR" "${HOME}/.local/bin"
-    cp "$DIR/lib.sh" "$DIR/code.sh" "$DIR/remote-init.sh" "$DIR/setup.sh" "$CONFIG_DIR/"
+    # 从本机配置目录运行时，源和目标是同一个文件，macOS 的 cp 会报 identical 并失败。
+    if [[ "$DIR" != "$CONFIG_DIR" ]]; then
+        cp "$DIR/lib.sh" "$DIR/code.sh" "$DIR/remote-init.sh" "$DIR/setup.sh" "$CONFIG_DIR/"
+    fi
     cat >"${HOME}/.local/bin/colab-code" <<EOF
 #!/bin/bash
 exec bash "${CONFIG_DIR}/code.sh" "\$@"
@@ -979,9 +982,24 @@ if [[ "$UI_LANG" == "en" ]]; then
 else
     info "上传初始化脚本"
 fi
-"$COLAB_BIN" upload -s "$SESSION" "$ENV_LOCAL" /tmp/google-colab.env
-"$COLAB_BIN" upload -s "$SESSION" "$DIR/remote-init.sh" /tmp/remote-init.sh
-rm -f "$ENV_LOCAL"
+upload_log=$(mktemp)
+if ! "$COLAB_BIN" upload -s "$SESSION" "$ENV_LOCAL" /tmp/google-colab.env >"$upload_log" 2>&1 \
+    || ! "$COLAB_BIN" upload -s "$SESSION" "$DIR/remote-init.sh" /tmp/remote-init.sh >"$upload_log" 2>&1; then
+    cat "$upload_log" >&2
+    rm -f "$upload_log" "$ENV_LOCAL"
+    if [[ "$UI_LANG" == "en" ]]; then
+        err "Failed to upload the init script"
+    else
+        err "初始化脚本上传失败"
+    fi
+    exit 1
+fi
+rm -f "$upload_log" "$ENV_LOCAL"
+if [[ "$UI_LANG" == "en" ]]; then
+    ok "Init script uploaded"
+else
+    ok "初始化脚本已上传"
+fi
 
 if [[ "$UI_LANG" == "en" ]]; then
     info "Installing the environment and downloading models. A model is a few GB to tens of GB."
@@ -1081,3 +1099,8 @@ else
     echo "这台机器大约 24 小时后会被清掉。还要用就重新运行:"
     echo "  bash ${DIR}/setup.sh"
 fi
+
+echo
+show_connect_panel
+echo
+exec "$COLAB_BIN" ssh -s "$SESSION"

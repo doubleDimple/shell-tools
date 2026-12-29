@@ -4,7 +4,8 @@
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 
-info() { printf '\n[init] %s\n' "$*"; }
+# colab exec 不是终端，stdout 会攒着不刷。阶段提示走 stderr，马上能看见。
+info() { printf '\n[init] %s\n' "$*" >&2; }
 
 if [[ "$(id -u)" -ne 0 ]]; then
     echo "需要 root，当前是 $(id -un)" >&2
@@ -103,10 +104,20 @@ nohup env \
     ollama serve >>/var/log/ollama.log 2>&1 &
 echo $! >/var/run/ollama.pid
 ready=0
-for _ in $(seq 1 60); do
+info "等待 Ollama 就绪"
+for i in $(seq 1 60); do
     if curl -sf --max-time 2 http://127.0.0.1:11434/api/version >/dev/null; then
         ready=1
         break
+    fi
+    if (( i % 3 == 0 )); then
+        filled=$(( i * 20 / 60 ))
+        if (( filled > 18 )); then
+            filled=18
+        fi
+        bar=$(printf '%*s' "$filled" '' | tr ' ' '█')
+        empty=$(printf '%*s' "$((20 - filled))" '' | tr ' ' '░')
+        printf '  %s%s  %3ds  正在启动 Ollama\n' "$bar" "$empty" "$i"
     fi
     sleep 1
 done
@@ -171,7 +182,7 @@ subprocess.check_call(["ollama", "create", dest, "-f", path])
 PY
 }
 
-# ollama pull 的进度条只在同一行刷新，colab exec 传不回来。改走 API，每 5% 打一行。
+# ollama 会按文件分片推送进度。这里按总字节合成一条，每增加 5% 打一行。
 pull_model() {
     python3 - "$1" <<'PY'
 import json, sys, urllib.request
@@ -197,8 +208,24 @@ except Exception as exc:
     print(f"下载失败: {exc}", file=sys.stderr, flush=True)
     sys.exit(1)
 
+layers = {}
 last_pct = -1
-last_digest = ""
+saw_bytes = False
+
+def emit(done, total, label, final=False):
+    global last_pct
+    if not total:
+        return
+    pct = 100 if final else min(99, int(done * 100 / total))
+    if pct != 100 and pct < last_pct + 5:
+        return
+    if pct == last_pct:
+        return
+    last_pct = pct
+    filled = min(20, pct // 5)
+    bar = "█" * filled + "░" * (20 - filled)
+    print(f"  {bar} {pct:3d}%  {human(done)}/{human(total)}  {label}", flush=True)
+
 with resp:
     for raw in resp:
         raw = raw.strip()
@@ -215,21 +242,20 @@ with resp:
         digest = ev.get("digest") or ""
         total = ev.get("total") or 0
         done = ev.get("completed") or 0
-        if digest != last_digest:
-            last_digest = digest
-            last_pct = -1
-        if total:
-            pct = int(done * 100 / total)
-            if pct != 100 and pct < last_pct + 5:
-                continue
-            if pct == last_pct:
-                continue
-            last_pct = pct
-            filled = min(20, pct // 5)
-            bar = "█" * filled + "░" * (20 - filled)
-            short = digest.split(":")[-1][:12] if digest else status
-            print(f"  {bar} {pct:3d}%  {human(done)}/{human(total)}  {short}", flush=True)
-        elif status:
+        if digest and total:
+            saw_bytes = True
+            layers[digest] = (done, total)
+            all_done = sum(item[0] for item in layers.values())
+            all_total = sum(item[1] for item in layers.values())
+            emit(all_done, all_total, "下载模型")
+        elif status == "success":
+            if saw_bytes:
+                all_done = sum(item[0] for item in layers.values())
+                all_total = sum(item[1] for item in layers.values()) or all_done
+                emit(all_total, all_total, "下载完成", final=True)
+            else:
+                print("  下载完成", flush=True)
+        elif status and not saw_bytes:
             print(f"  {status}", flush=True)
 PY
 }
@@ -263,14 +289,34 @@ exec ollama run ${CHAT_MODEL} "\$@"
 EOF
 chmod 755 /usr/local/bin/chat
 
-info "试跑 ${CHAT_MODEL}"
+info "试跑 ${CHAT_MODEL}。第一次要把模型载入显存，下面每 3 秒更新一次"
 python3 - "$CHAT_MODEL" <<'PY'
-import json, sys, urllib.request
+import json, sys, threading, time, urllib.request
+
 model = sys.argv[1]
+started = time.time()
+stop = False
+got = False
+
+def show(pct, label):
+    pct = max(0, min(100, int(pct)))
+    filled = min(20, pct // 5)
+    bar = "█" * filled + "░" * (20 - filled)
+    elapsed = int(time.time() - started)
+    print(f"  {bar} {pct:3d}%  {elapsed:3d}s  {label}", flush=True)
+
+def beat():
+    while not stop:
+        elapsed = int(time.time() - started)
+        pct = min(90, elapsed * 90 // 90)
+        show(pct, "正在把模型载入显存")
+        time.sleep(3)
+
+threading.Thread(target=beat, daemon=True).start()
 body = json.dumps({
     "model": model,
     "messages": [{"role": "user", "content": "用 Python 写函数 add(a, b)，只输出代码"}],
-    "stream": False,
+    "stream": True,
     "options": {"num_predict": 80, "temperature": 0.2},
 }).encode()
 req = urllib.request.Request(
@@ -278,12 +324,38 @@ req = urllib.request.Request(
     data=body,
     headers={"Content-Type": "application/json"},
 )
-with urllib.request.urlopen(req, timeout=300) as resp:
-    data = json.load(resp)
-msg = data.get("message") or {}
-content = (msg.get("content") or "").strip()
-print(content)
-if not content:
+try:
+    resp = urllib.request.urlopen(req, timeout=600)
+except Exception as exc:
+    stop = True
+    print(f"试跑失败: {exc}", file=sys.stderr, flush=True)
+    sys.exit(1)
+with resp:
+    for raw in resp:
+        raw = raw.strip()
+        if not raw:
+            continue
+        ev = json.loads(raw.decode())
+        if ev.get("error"):
+            stop = True
+            print(ev["error"], file=sys.stderr, flush=True)
+            sys.exit(1)
+        total = ev.get("total") or 0
+        done = ev.get("completed") or 0
+        if total and not got:
+            show(done * 100 / total, ev.get("status") or "正在把模型载入显存")
+        piece = ((ev.get("message") or {}).get("content") or "")
+        if piece and not got:
+            got = True
+            stop = True
+            show(100, "模型已载入，开始输出示例代码")
+        if piece:
+            print(piece, end="", flush=True)
+        if ev.get("done"):
+            break
+stop = True
+print(flush=True)
+if not got:
     raise SystemExit("模型没有返回文字")
 PY
 
