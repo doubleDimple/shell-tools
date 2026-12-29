@@ -268,7 +268,7 @@ info "显卡 ${GPU}（${VRAM}GB），会话 ${SESSION}，上下文 ${CTX}"
 info "模型: ${CHOSEN[*]}"
 
 setup_proxy
-need_colab
+ensure_colab
 ensure_key
 mkdir -p "$CONFIG_DIR"
 

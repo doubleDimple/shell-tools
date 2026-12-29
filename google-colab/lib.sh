@@ -62,9 +62,208 @@ setup_proxy() {
 need_colab() {
     if [[ ! -x "$COLAB_BIN" ]]; then
         err "找不到 colab：$COLAB_BIN"
-        err "先安装 Google Colab CLI 到 ~/.local/bin/colab"
+        err "先运行 setup.sh，它会安装并登录"
         exit 1
     fi
+}
+
+# macOS 11 x86_64：新版 cryptography 没有 Intel wheel，pyarrow 16+ 一导入就崩。
+colab_needs_pins() {
+    [[ "$(uname -s)" == "Darwin" && "$(uname -m)" == "x86_64" ]] || return 1
+    local major
+    major=$(sw_vers -productVersion 2>/dev/null | cut -d. -f1)
+    [[ -n "$major" && "$major" -lt 12 ]]
+}
+
+colab_python_ok() {
+    local py="$1" max=13
+    [[ -x "$py" ]] || return 1
+    if colab_needs_pins; then
+        max=12
+    fi
+    "$py" -c "import sys; v=sys.version_info[:2]; raise SystemExit(0 if (3, 10) <= v <= (3, ${max}) else 1)" \
+        >/dev/null 2>&1
+}
+
+find_colab_python() {
+    local c path
+    COLAB_PY=""
+    if colab_python_ok "${HOME}/.local/share/python-3.12/bin/python3"; then
+        COLAB_PY="${HOME}/.local/share/python-3.12/bin/python3"
+        return 0
+    fi
+    for c in python3.12 python3.11 python3.10 python3.13 python3; do
+        path=$(command -v "$c" 2>/dev/null || true)
+        if [[ -n "$path" ]] && colab_python_ok "$path"; then
+            COLAB_PY="$path"
+            return 0
+        fi
+    done
+    return 1
+}
+
+install_python312() {
+    local triple url tmp dest
+    case "$(uname -s)-$(uname -m)" in
+        Darwin-x86_64) triple="x86_64-apple-darwin" ;;
+        Darwin-arm64) triple="aarch64-apple-darwin" ;;
+        Linux-x86_64) triple="x86_64-unknown-linux-gnu" ;;
+        Linux-aarch64|Linux-arm64) triple="aarch64-unknown-linux-gnu" ;;
+        *)
+            err "没有能用的 Python 3.10–3.12，当前系统也没有现成的安装包"
+            exit 1
+            ;;
+    esac
+    dest="${HOME}/.local/share/python-3.12"
+    if colab_python_ok "${dest}/bin/python3"; then
+        COLAB_PY="${dest}/bin/python3"
+        return 0
+    fi
+    url="https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.12.16+20261201-${triple}-install_only.tar.gz"
+    info "下载 Python 3.12（本机现有的 Python 装不了 Colab CLI）"
+    tmp=$(mktemp -d)
+    curl -fL --retry 3 -o "${tmp}/py.tgz" "$url"
+    tar -xzf "${tmp}/py.tgz" -C "$tmp"
+    if [[ ! -x "${tmp}/python/bin/python3" ]]; then
+        rm -rf "$tmp"
+        err "Python 3.12 压缩包里没有 python/bin/python3"
+        exit 1
+    fi
+    mkdir -p "${HOME}/.local/share"
+    rm -rf "$dest"
+    mv "${tmp}/python" "$dest"
+    rm -rf "$tmp"
+    COLAB_PY="${dest}/bin/python3"
+}
+
+resolve_colab_bin() {
+    local found
+    if [[ -n "${COLAB:-}" && -x "$COLAB" ]]; then
+        COLAB_BIN="$COLAB"
+        return 0
+    fi
+    if [[ -x "${HOME}/.local/bin/colab" ]]; then
+        COLAB_BIN="${HOME}/.local/bin/colab"
+        return 0
+    fi
+    found=$(command -v colab 2>/dev/null || true)
+    if [[ -n "$found" && -x "$found" ]]; then
+        COLAB_BIN="$found"
+        return 0
+    fi
+    return 1
+}
+
+install_colab_cli() {
+    local py venv="${HOME}/.local/share/google-colab-cli" pip
+    if ! find_colab_python; then
+        install_python312
+    fi
+    py="$COLAB_PY"
+    if [[ -z "$py" || ! -x "$py" ]]; then
+        err "没有可用的 Python，装不了 Colab CLI"
+        exit 1
+    fi
+    info "安装 Google Colab CLI 到 ${venv}"
+    "$py" -m venv "$venv"
+    pip="${venv}/bin/python"
+    "$pip" -m pip install -U pip
+    if colab_needs_pins; then
+        # 先钉住，避免装 CLI 时拉到没有 wheel 的新版本。
+        "$pip" -m pip install 'cryptography==46.0.3' 'pyarrow==15.0.2'
+    fi
+    "$pip" -m pip install google-colab-cli
+    if colab_needs_pins; then
+        "$pip" -m pip install 'cryptography==46.0.3' 'pyarrow==15.0.2'
+    fi
+    mkdir -p "${HOME}/.local/bin"
+    ln -sfn "${venv}/bin/colab" "${HOME}/.local/bin/colab"
+    COLAB_BIN="${HOME}/.local/bin/colab"
+    if ! "$COLAB_BIN" version >/dev/null 2>&1; then
+        err "Colab CLI 装完后仍无法运行"
+        exit 1
+    fi
+    ok "Colab CLI 已安装：$("$COLAB_BIN" version 2>/dev/null | tr -d '\r')"
+}
+
+# 只判断钥匙串里的令牌能不能用，不弹出登录。0 表示已经登录。
+colab_token_valid() {
+    local py line
+    line=$(head -n 1 "$COLAB_BIN" 2>/dev/null || true)
+    line=${line#\#!}
+    line=${line#"${line%%[![:space:]]*}"}
+    if [[ "$line" == *"/env "* || "$line" == "env "* ]]; then
+        py=${line#*env }
+        py=${py%% *}
+        py=$(command -v "$py" 2>/dev/null || true)
+    else
+        py=${line%% *}
+    fi
+    [[ -n "$py" && -x "$py" ]] || return 1
+    "$py" - <<'PY'
+import json, os, sys
+try:
+    import keyring
+    from google.auth.transport.requests import Request
+    from google.oauth2.credentials import Credentials
+except Exception:
+    sys.exit(1)
+raw = None
+try:
+    raw = keyring.get_password("google-colab-cli", "oauth_token")
+except Exception:
+    raw = None
+if not raw:
+    path = os.path.expanduser("~/.config/colab-cli/token.json")
+    if os.path.isfile(path):
+        with open(path, encoding="utf-8") as fh:
+            raw = fh.read()
+if not raw:
+    sys.exit(1)
+try:
+    creds = Credentials.from_authorized_user_info(json.loads(raw))
+except Exception:
+    sys.exit(1)
+if not creds.valid:
+    if not (creds.expired and creds.refresh_token):
+        sys.exit(1)
+    try:
+        creds.refresh(Request())
+    except Exception:
+        sys.exit(1)
+sys.exit(0 if creds.valid else 1)
+PY
+}
+
+ensure_colab_login() {
+    local email
+    if colab_token_valid; then
+        email=$("$COLAB_BIN" whoami 2>/dev/null | awk -F: '/^Email:/ {gsub(/^[ \t]+/, "", $2); print $2; exit}')
+        if [[ -n "$email" && "$email" != *unavailable* ]]; then
+            ok "Colab 已登录: ${email}"
+            return 0
+        fi
+        err "本机有 Colab 登录信息，但 colab whoami 没有返回账号。请检查代理后再运行。"
+        exit 1
+    fi
+    if [[ ! -t 0 ]]; then
+        err "Colab 还没登录。请在终端里重新运行本脚本。"
+        err "Colab 会给出一个链接，用浏览器登录后，把页面上的授权码粘贴回来。"
+        exit 1
+    fi
+    info "Colab 还没登录。下面按它自己的方式授权：打开链接，登录后把授权码粘贴回来。"
+    "$COLAB_BIN" whoami
+    ok "Colab 已登录"
+}
+
+ensure_colab() {
+    if resolve_colab_bin && "$COLAB_BIN" version >/dev/null 2>&1; then
+        ok "Colab CLI 已安装：$("$COLAB_BIN" version 2>/dev/null | tr -d '\r')"
+    else
+        info "没有找到可用的 colab，开始安装"
+        install_colab_cli
+    fi
+    ensure_colab_login
 }
 
 gpu_vram() {

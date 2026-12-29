@@ -18,7 +18,9 @@ bash google-colab/setup.sh
 bash <(curl -fsSL https://raw.githubusercontent.com/doubleDimple/shell-tools/master/google-colab/setup.sh)
 ```
 
-脚本会问两件事：
+脚本会先检查本机有没有 `colab`。没有就自动安装到 `~/.local/bin/colab`。已经安装了就检查是否登录；没登录就走 Colab 自己的授权：终端里给出链接，用浏览器登录后把授权码粘贴回来。
+
+然后问两件事：
 
 1. 显卡。默认 T4。Ultra 5x 大约 1000 个单元，T4 按大约 1.3 单元/小时可以开满一个月。
 2. 模型。列出当前显卡放得下的开源模型，可以多选、选全部，或者自己填任意 Ollama 标签。
