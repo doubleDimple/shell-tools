@@ -175,7 +175,58 @@ recommend_note() {
     fi
 }
 
+show_runtime_status() {
+    load_session_lines
+    local balance="—" gpus="" line hw count
+    balance=$("$COLAB_BIN" usage 2>/dev/null | awk -F': ' '/^Current balance:/ {print $2; exit}')
+    balance=${balance%% *}
+    [[ -n "$balance" ]] || balance="—"
+    count=${#SESS_NAMES[@]}
+    if [[ "$count" -gt 0 ]]; then
+        for line in "${SESS_LINES[@]}"; do
+            hw=$(printf '%s\n' "$line" | sed -n 's/.*Hardware: \([^|]*\).*/\1/p')
+            hw=$(printf '%s' "$hw" | awk '{$1=$1; print}')
+            [[ -n "$hw" ]] || hw="?"
+            if [[ -n "$gpus" ]]; then
+                gpus+=", "
+            fi
+            gpus+="$hw"
+        done
+    else
+        gpus="—"
+    fi
+    python3 - "$count" "$gpus" "$balance" <<'PY'
+import sys
+count, gpus, balance = sys.argv[1:4]
+rows = [
+    f"  已开机器 / VMs       {count}",
+    f"  GPU                  {gpus}",
+    f"  剩余点数 / Left      {balance}",
+]
+
+def dw(text):
+    return sum(2 if ord(ch) > 0x2E80 else 1 for ch in text)
+
+inner = max([dw(text) for text in rows] + [42])
+green = "\033[1;92m"
+cyan = "\033[1;96m"
+off = "\033[0m"
+
+def pad(text):
+    return text + " " * (inner - dw(text))
+
+bar = "─" * inner
+print(f"{green}┌{bar}┐{off}")
+for text in rows:
+    print(f"{green}│{off}{cyan}{pad(text)}{off}{green}│{off}")
+print(f"{green}└{bar}┘{off}")
+PY
+}
+
 choose_lang() {
+    echo
+    show_runtime_status
+    echo
     echo "=== Language / 语言 ==="
     echo "  1) 中文"
     echo "  2) English"
@@ -506,21 +557,129 @@ apply_session_line() {
     fi
 }
 
-# 有正在运行的机器时，先问连上去还是新开。多台必须指定编号。0 表示连接。
-choose_existing_or_new() {
-    load_session_lines
-    if [[ ${#SESS_NAMES[@]} -eq 0 ]]; then
-        return 1
+# 把编号或会话名解析成 SESS_NAMES 里的名字。找到则打印名字。
+pick_session_name() {
+    local choice="$1" i
+    if [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= ${#SESS_NAMES[@]} )); then
+        echo "${SESS_NAMES[$((choice - 1))]}"
+        return 0
     fi
-    local i choice prompt
+    for i in "${!SESS_NAMES[@]}"; do
+        if [[ "$choice" == "${SESS_NAMES[$i]}" ]]; then
+            echo "$choice"
+            return 0
+        fi
+    done
+    return 1
+}
+
+stop_one_session() {
+    local target="" choice confirm
+    if [[ ${#SESS_NAMES[@]} -eq 1 ]]; then
+        target="${SESS_NAMES[0]}"
+    else
+        if [[ "$UI_LANG" == "en" ]]; then
+            choice=$(ask "Which VM to stop? Number or name")
+        else
+            choice=$(ask "终止哪一台？编号或会话名")
+        fi
+        target=$(pick_session_name "$choice") || true
+        if [[ -z "$target" ]]; then
+            if [[ "$UI_LANG" == "en" ]]; then
+                err "No such VM: $choice"
+            else
+                err "没有这台机器: $choice"
+            fi
+            return
+        fi
+    fi
+    if [[ "$UI_LANG" == "en" ]]; then
+        confirm="Stop ${target}? Its disk will be wiped"
+    else
+        confirm="终止 ${target}？这台机器的磁盘会清掉"
+    fi
+    ask_yn "$confirm" "n" || return
+    if "$COLAB_BIN" stop -s "$target"; then
+        if [[ "$UI_LANG" == "en" ]]; then
+            ok "Stopped ${target}"
+        else
+            ok "已终止 ${target}"
+        fi
+    else
+        if [[ "$UI_LANG" == "en" ]]; then
+            err "Could not stop ${target}"
+        else
+            err "没能终止 ${target}"
+        fi
+    fi
+}
+
+stop_all_sessions() {
+    local confirm
+    if [[ "$UI_LANG" == "en" ]]; then
+        confirm="Stop all ${#SESS_NAMES[@]} VMs? Their disks will be wiped"
+    else
+        confirm="终止全部 ${#SESS_NAMES[@]} 台？这些机器的磁盘都会清掉"
+    fi
+    ask_yn "$confirm" "n" || return
+    if "$COLAB_BIN" stop --all; then
+        if [[ "$UI_LANG" == "en" ]]; then
+            ok "Stopped every VM"
+        else
+            ok "已全部终止"
+        fi
+    else
+        if [[ "$UI_LANG" == "en" ]]; then
+            err "Could not stop every VM"
+        else
+            err "没能全部终止"
+        fi
+    fi
+}
+
+# 有正在运行的机器时，先问连上去、终止，还是新开。多台必须指定编号。0 表示连接。
+choose_existing_or_new() {
+    local i choice prompt target first=1
     while true; do
+        load_session_lines
         echo
+        if [[ ${#SESS_NAMES[@]} -eq 0 ]]; then
+            if [[ "$first" == 1 ]]; then
+                return 1
+            fi
+            if [[ "$UI_LANG" == "en" ]]; then
+                echo "=== Running VMs ==="
+                echo "No VMs are running."
+                echo "  n) Start a new VM"
+                echo "  0) Quit"
+                choice=$(ask "Choose" "n")
+            else
+                echo "=== 已有机器 ==="
+                echo "现在没有正在运行的机器。"
+                echo "  n) 新开一台"
+                echo "  0) 退出"
+                choice=$(ask "选择" "n")
+            fi
+            case "$choice" in
+                0|q|Q|quit|exit) exit 0 ;;
+                n|N|new) return 1 ;;
+                *)
+                    if [[ "$UI_LANG" == "en" ]]; then
+                        err "No such option: $choice"
+                    else
+                        err "没有这个选项: $choice"
+                    fi
+                    ;;
+            esac
+            continue
+        fi
+        first=0
         if [[ "$UI_LANG" == "en" ]]; then
             echo "=== Running VMs ==="
-            prompt="Connect to one, or n for a new VM"
+            prompt="Number to connect, k to stop one, a to stop all, n for new"
         else
             echo "=== 已有机器 ==="
-            prompt="连接哪一台，或 n 新开"
+            prompt="编号连接，k 终止一台，a 全部终止，n 新开"
         fi
         for i in "${!SESS_NAMES[@]}"; do
             if [[ "$UI_LANG" == "en" ]]; then
@@ -531,9 +690,13 @@ choose_existing_or_new() {
             echo "      ${SESS_LINES[$i]}"
         done
         if [[ "$UI_LANG" == "en" ]]; then
+            echo "  k) Stop one VM"
+            echo "  a) Stop all VMs"
             echo "  n) Start a new VM"
             echo "  0) Quit"
         else
+            echo "  k) 终止一台"
+            echo "  a) 全部终止"
             echo "  n) 新开一台"
             echo "  0) 退出"
         fi
@@ -545,17 +708,18 @@ choose_existing_or_new() {
         case "$choice" in
             0|q|Q|quit|exit) exit 0 ;;
             n|N|new) return 1 ;;
+            k|K) stop_one_session; continue ;;
+            a|A) stop_all_sessions; continue ;;
         esac
-        if [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= ${#SESS_NAMES[@]} )); then
-            apply_session_line "${SESS_LINES[$((choice - 1))]}"
-            return 0
+        target=$(pick_session_name "$choice") || true
+        if [[ -n "$target" ]]; then
+            for i in "${!SESS_NAMES[@]}"; do
+                if [[ "${SESS_NAMES[$i]}" == "$target" ]]; then
+                    apply_session_line "${SESS_LINES[$i]}"
+                    return 0
+                fi
+            done
         fi
-        for i in "${!SESS_NAMES[@]}"; do
-            if [[ "$choice" == "${SESS_NAMES[$i]}" ]]; then
-                apply_session_line "${SESS_LINES[$i]}"
-                return 0
-            fi
-        done
         if [[ "$UI_LANG" == "en" ]]; then
             err "No such VM: $choice"
         else
@@ -606,6 +770,7 @@ EOF
 }
 
 if [[ -t 0 && "$LANG_SET" == 0 ]]; then
+    prepare_colab
     choose_lang
 fi
 
@@ -616,22 +781,72 @@ if [[ -t 0 && -z "$MODEL_ARG" && "$INSTALL_ALL" == 0 ]]; then
     fi
 fi
 
+show_connect_panel() {
+    python3 - "$UI_LANG" "$GPU" "$VRAM" "$SESSION" <<'PY'
+import sys
+lang, gpu, vram, session = sys.argv[1:5]
+if lang == "en":
+    rows = [
+        ("title", f"  Connected    {gpu}  {vram}GB    session {session}"),
+        ("rule", ""),
+        ("head", "  Chat"),
+        ("text", "  Entering this VM now."),
+        ("cmd", "  chat"),
+        ("text", "  Type exit to leave the VM."),
+        ("gap", ""),
+        ("head", "  Edit code on this Mac"),
+        ("text", "  Type exit first, then run this on the Mac:"),
+        ("cmd", "  cd your-project && colab-code"),
+    ]
+else:
+    rows = [
+        ("title", f"  已连接    {gpu}  {vram}GB    会话 {session}"),
+        ("rule", ""),
+        ("head", "  聊天"),
+        ("text", "  马上进入这台机器。直接输入"),
+        ("cmd", "  chat"),
+        ("text", "  输入 exit 离开这台机器。"),
+        ("gap", ""),
+        ("head", "  改本机代码"),
+        ("text", "  先 exit，回到 Mac 后执行"),
+        ("cmd", "  cd 你的项目 && colab-code"),
+    ]
+
+def dw(text):
+    width = 0
+    for ch in text:
+        width += 2 if ord(ch) > 0x2E80 else 1
+    return width
+
+inner = max([dw(text) for _, text in rows] + [44])
+green = "\033[1;92m"
+yellow = "\033[1;93m"
+cyan = "\033[1;96m"
+dim = "\033[2m"
+off = "\033[0m"
+
+def pad(text):
+    return text + " " * (inner - dw(text))
+
+bar = "─" * inner
+print(f"{green}┌{bar}┐{off}")
+for kind, text in rows:
+    if kind == "rule":
+        print(f"{green}├{bar}┤{off}")
+        continue
+    if kind == "gap":
+        print(f"{green}│{off}{' ' * inner}{green}│{off}")
+        continue
+    color = {"title": green, "head": yellow, "cmd": cyan, "text": dim}.get(kind, "")
+    print(f"{green}│{off}{color}{pad(text)}{off}{green}│{off}")
+print(f"{green}└{bar}┘{off}")
+PY
+}
+
 if [[ "$CONNECT" == 1 ]]; then
     save_connected_config
     echo
-    if [[ "$UI_LANG" == "en" ]]; then
-        echo -e "${BOLD}${BRIGHT_GREEN}============================================${NC}"
-        echo -e "${BOLD}${BRIGHT_GREEN}  ★  CONNECTED    ${GPU}  ${VRAM}GB  session ${SESSION}${NC}"
-        echo -e "${BOLD}${BRIGHT_GREEN}============================================${NC}"
-        echo "Opening a shell on this VM. Type exit to leave."
-        echo "After you leave, edit local code with: cd your-project && colab-code"
-    else
-        echo -e "${BOLD}${BRIGHT_GREEN}============================================${NC}"
-        echo -e "${BOLD}${BRIGHT_GREEN}  ★  已连接    ${GPU}  ${VRAM}GB  会话 ${SESSION}${NC}"
-        echo -e "${BOLD}${BRIGHT_GREEN}============================================${NC}"
-        echo "正在进入这台机器的终端。输入 exit 离开。"
-        echo "离开之后，改本机代码用: cd 你的项目 && colab-code"
-    fi
+    show_connect_panel
     echo
     exec "$COLAB_BIN" ssh -s "$SESSION"
 fi
