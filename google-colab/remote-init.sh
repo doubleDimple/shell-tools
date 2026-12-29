@@ -3,7 +3,6 @@
 # 这台机器没有 systemd，Docker 起不来，这里不装 Docker。
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
-export TZ=Asia/Shanghai
 
 info() { printf '\n[init] %s\n' "$*"; }
 
@@ -18,6 +17,7 @@ if [[ -f /tmp/google-colab.env ]]; then
 fi
 MODELS=${MODELS:-qwen3:14b}
 CTX=${CTX:-8192}
+UI_LANG=${UI_LANG:-}
 
 info "安装基础软件包"
 apt-get update -y
@@ -25,10 +25,13 @@ apt-get install -y \
     ca-certificates curl wget git vim nano htop tree unzip zip \
     net-tools dnsutils build-essential gnupg lsb-release pciutils zstd
 
-info "时区 Asia/Shanghai"
-ln -sfn /usr/share/zoneinfo/Asia/Shanghai /etc/localtime
-printf 'Asia/Shanghai\n' >/etc/timezone
-date
+if [[ "$UI_LANG" == "zh" ]]; then
+    export TZ=Asia/Shanghai
+    info "时区 Asia/Shanghai"
+    ln -sfn /usr/share/zoneinfo/Asia/Shanghai /etc/localtime
+    printf 'Asia/Shanghai\n' >/etc/timezone
+    date
+fi
 
 bashrc=/root/.bashrc
 touch "$bashrc"
@@ -43,7 +46,6 @@ if ! grep -q '自定义彩色配置 (由 google-colab 添加)' "$bashrc"; then
     cat >>"$bashrc" <<'BASHRC_EOF'
 
 # === 自定义彩色配置 (由 google-colab 添加) ===
-export TZ=Asia/Shanghai
 export PS1='\[\033[01;32m\]\u@\h\[\033[00m\]:\[\033[01;34m\]\w\[\033[00m\]\$ '
 alias ls='ls --color=auto'
 alias ll='ls -alF --color=auto'
@@ -60,6 +62,9 @@ alias free='free -h'
 alias top='htop'
 
 BASHRC_EOF
+    if [[ "$UI_LANG" == "zh" ]]; then
+        printf 'export TZ=Asia/Shanghai\n' >>"$bashrc"
+    fi
 fi
 
 if ! command -v speedtest >/dev/null 2>&1; then
@@ -166,11 +171,74 @@ subprocess.check_call(["ollama", "create", dest, "-f", path])
 PY
 }
 
+# ollama pull 的进度条只在同一行刷新，colab exec 传不回来。改走 API，每 5% 打一行。
+pull_model() {
+    python3 - "$1" <<'PY'
+import json, sys, urllib.request
+
+tag = sys.argv[1]
+req = urllib.request.Request(
+    "http://127.0.0.1:11434/api/pull",
+    data=json.dumps({"name": tag, "stream": True}).encode(),
+    headers={"Content-Type": "application/json"},
+)
+
+def human(n):
+    n = float(n)
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{int(n)}B" if unit == "B" else f"{n:.1f}{unit}"
+        n /= 1024
+    return f"{n:.1f}GB"
+
+try:
+    resp = urllib.request.urlopen(req)
+except Exception as exc:
+    print(f"下载失败: {exc}", file=sys.stderr, flush=True)
+    sys.exit(1)
+
+last_pct = -1
+last_digest = ""
+with resp:
+    for raw in resp:
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            ev = json.loads(raw.decode())
+        except json.JSONDecodeError:
+            continue
+        if ev.get("error"):
+            print(ev["error"], file=sys.stderr, flush=True)
+            sys.exit(1)
+        status = ev.get("status") or ""
+        digest = ev.get("digest") or ""
+        total = ev.get("total") or 0
+        done = ev.get("completed") or 0
+        if digest != last_digest:
+            last_digest = digest
+            last_pct = -1
+        if total:
+            pct = int(done * 100 / total)
+            if pct != 100 and pct < last_pct + 5:
+                continue
+            if pct == last_pct:
+                continue
+            last_pct = pct
+            filled = min(20, pct // 5)
+            bar = "█" * filled + "░" * (20 - filled)
+            short = digest.split(":")[-1][:12] if digest else status
+            print(f"  {bar} {pct:3d}%  {human(done)}/{human(total)}  {short}", flush=True)
+        elif status:
+            print(f"  {status}", flush=True)
+PY
+}
+
 FIRST=""
 CODE_MODEL=""
 for tag in $MODELS; do
     info "下载模型 $tag"
-    ollama pull "$tag"
+    pull_model "$tag"
     if [[ -z "$FIRST" ]]; then
         FIRST="$tag"
     fi

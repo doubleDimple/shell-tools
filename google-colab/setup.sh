@@ -38,26 +38,26 @@ fi
 # shellcheck disable=SC1091
 source "$DIR/lib.sh"
 
-# tag|最低显存GB|说明。显存不够的项不会出现在菜单里，仍可用 --model 强制指定。
+# tag|最低显存GB|中文说明|English。显存不够的项不会出现在菜单里，仍可用 --model 强制指定。
 CATALOG=(
-    "qwen3:14b|16|Qwen3 14B Q4，中文和代码，T4 上最合适"
-    "qwen2.5-coder:14b|16|Qwen2.5 Coder 14B，写代码"
-    "qwen3.5:9b|16|Qwen3.5 9B，上下文更长"
-    "qwen3:8b|16|Qwen3 8B，更快"
-    "qwen3:4b|16|Qwen3 4B，小而快"
-    "qwen2.5-coder:7b|16|Qwen2.5 Coder 7B"
-    "qwen2.5:14b|16|Qwen2.5 14B"
-    "llama3.1:8b|16|Llama 3.1 8B"
-    "gemma4:12b|16|Gemma 4 12B"
-    "gemma2:9b|16|Gemma 2 9B"
-    "phi4:latest|16|Phi-4 14B"
-    "deepseek-r1:14b|16|DeepSeek R1 蒸馏 14B，偏推理"
-    "deepseek-r1:8b|16|DeepSeek R1 蒸馏 8B"
-    "mistral:7b|16|Mistral 7B"
-    "gemma4:26b|24|Gemma 4 26B MoE，16GB 放不下"
-    "gpt-oss:20b|24|gpt-oss 20B，T4 没有 FP4 硬件，不适合"
-    "qwen3:32b|40|Qwen3 32B Q4，约 20GB，要 A100 或更大"
-    "llama3.1:70b|80|Llama 3.1 70B Q4，要 80GB 以上"
+    "qwen3:14b|16|Qwen3 14B Q4，中文和代码|Qwen3 14B Q4, Chinese and code"
+    "qwen2.5-coder:14b|16|Qwen2.5 Coder 14B，写代码|Qwen2.5 Coder 14B, for writing code"
+    "qwen3.5:9b|16|Qwen3.5 9B，上下文更长|Qwen3.5 9B, longer context"
+    "qwen3:8b|16|Qwen3 8B，更快|Qwen3 8B, faster"
+    "qwen3:4b|16|Qwen3 4B，小而快|Qwen3 4B, small and fast"
+    "qwen2.5-coder:7b|16|Qwen2.5 Coder 7B|Qwen2.5 Coder 7B"
+    "qwen2.5:14b|16|Qwen2.5 14B|Qwen2.5 14B"
+    "llama3.1:8b|16|Llama 3.1 8B|Llama 3.1 8B"
+    "gemma4:12b|16|Gemma 4 12B|Gemma 4 12B"
+    "gemma2:9b|16|Gemma 2 9B|Gemma 2 9B"
+    "phi4:latest|16|Phi-4 14B|Phi-4 14B"
+    "deepseek-r1:14b|16|DeepSeek R1 蒸馏 14B，偏推理|DeepSeek R1 distill 14B, reasoning"
+    "deepseek-r1:8b|16|DeepSeek R1 蒸馏 8B|DeepSeek R1 distill 8B"
+    "mistral:7b|16|Mistral 7B|Mistral 7B"
+    "gemma4:26b|24|Gemma 4 26B MoE|Gemma 4 26B MoE"
+    "gpt-oss:20b|24|gpt-oss 20B，需要 FP4，这几张卡大多跑不好|gpt-oss 20B, needs FP4 and is a poor fit on these GPUs"
+    "qwen3:32b|40|Qwen3 32B Q4，约 20GB|Qwen3 32B Q4, about 20GB"
+    "llama3.1:70b|80|Llama 3.1 70B Q4|Llama 3.1 70B Q4"
 )
 
 GPU="T4"
@@ -65,14 +65,19 @@ GPU_SET=0
 HIGH_MEM=0
 MODEL_ARG=""
 INSTALL_ALL=0
+LANG_SET=0
 
 usage() {
     cat <<EOF
-用法: bash setup.sh [--gpu T4|L4|A100|G4|H100] [--high-mem] [--model 标签] [--all]
+用法: bash setup.sh [--lang zh|en] [--gpu T4|L4|A100|G4|H100] [--high-mem] [--model 标签] [--all]
+Usage: bash setup.sh [--lang zh|en] [--gpu T4|L4|A100|G4|H100] [--high-mem] [--model tag] [--all]
 
-不带参数时会在终端里选择显卡和模型。
+不带参数时会先选语言，再选显卡和模型。
+With no arguments it asks for a language, then a GPU and a model.
 --model 可以写多个，用逗号分隔，例如 qwen3:14b,qwen2.5-coder:14b
---all 安装当前显卡放得下的全部推荐模型。
+--model accepts several tags separated by commas.
+--all 安装当前显卡放得下的全部模型。
+--all installs every model that fits on the selected GPU.
 EOF
 }
 
@@ -82,15 +87,28 @@ while [[ $# -gt 0 ]]; do
         --high-mem) HIGH_MEM=1; shift ;;
         --model) MODEL_ARG="$2"; shift 2 ;;
         --all) INSTALL_ALL=1; shift ;;
+        --lang)
+            case "$2" in
+                en|EN|english|English) UI_LANG=en ;;
+                zh|ZH|cn|CN|chinese|Chinese) UI_LANG=zh ;;
+                *) err "未知语言 / Unknown language: $2"; usage; exit 1 ;;
+            esac
+            LANG_SET=1
+            shift 2
+            ;;
         -h|--help) usage; exit 0 ;;
-        *) err "未知参数: $1"; usage; exit 1 ;;
+        *) err "未知参数 / Unknown argument: $1"; usage; exit 1 ;;
     esac
 done
 
 GPU=$(printf '%s' "$GPU" | tr '[:lower:]' '[:upper:]')
 VRAM=$(gpu_vram "$GPU")
 if [[ "$VRAM" == 0 ]]; then
-    err "不支持的 GPU: $GPU（可选 T4 L4 A100 G4 H100）"
+    if [[ "$UI_LANG" == "en" ]]; then
+        err "Unsupported GPU: $GPU (choose T4, L4, A100, G4, or H100)"
+    else
+        err "不支持的 GPU: $GPU（可选 T4 L4 A100 G4 H100）"
+    fi
     exit 1
 fi
 if [[ "$GPU" == "A100" && "$HIGH_MEM" == 1 ]]; then
@@ -102,28 +120,103 @@ visible_desc=()
 refresh_visible() {
     visible_tags=()
     visible_desc=()
-    local item tag need desc
+    local item tag need desc_zh desc_en desc
     for item in "${CATALOG[@]}"; do
-        IFS='|' read -r tag need desc <<<"$item"
+        IFS='|' read -r tag need desc_zh desc_en <<<"$item"
         if (( need <= VRAM )); then
+            if [[ "$UI_LANG" == "en" ]]; then
+                desc="$desc_en"
+            else
+                desc="$desc_zh"
+            fi
             visible_tags+=("$tag")
             visible_desc+=("$desc")
         fi
     done
 }
 
-choose_gpu() {
-    echo "=== Colab GPU ==="
-    echo "后面的数字是每小时扣掉的计算单元。空闲也扣。Google 会改价，以 colab usage 为准。"
-    echo "  1) T4     16GB     1.32 单元/小时"
-    echo "  2) L4     24GB     2.73 单元/小时"
-    echo "  3) A100   40GB     9.59 单元/小时，高内存 80GB 为 13.10"
-    echo "  4) G4     96GB    12.35 单元/小时"
-    echo "  5) H100   80GB    约 18 单元/小时"
-    echo "  0) 退出"
-    echo "T4、L4、A100、G4 是 2026-12 的实测。H100 只有 2026-07 的约 18，之后没有新的数。"
+# 按这张卡来推荐，优先中文和代码，而不是只挑放得下的最大模型。
+recommend_tag() {
+    case "$GPU" in
+        A100) echo "qwen3:32b" ;;
+        L4) echo "gemma4:26b" ;;
+        G4|H100) echo "llama3.1:70b" ;;
+        *) echo "qwen3:14b" ;;
+    esac
+}
+
+recommend_note() {
+    if [[ "$UI_LANG" == "en" ]]; then
+        case "$GPU" in
+            A100)
+                if (( VRAM >= 80 )); then
+                    echo "A100 80GB: qwen3:32b is the best pick for Chinese and code, about 20GB. 70B also fits, but 32B is the better coding model."
+                else
+                    echo "A100 40GB: qwen3:32b is the best pick for Chinese and code, about 20GB. It fits on this GPU."
+                fi
+                ;;
+            L4) echo "L4 24GB: gemma4:26b is the best pick. For Chinese and code, choose qwen3:14b instead." ;;
+            G4|H100) echo "${GPU} ${VRAM}GB: llama3.1:70b is the best pick. For Chinese and code, choose qwen3:32b instead." ;;
+            *) echo "T4 16GB: qwen3:14b is the best pick for Chinese and code on this GPU." ;;
+        esac
+    else
+        case "$GPU" in
+            A100)
+                if (( VRAM >= 80 )); then
+                    echo "A100 80GB 最推荐 qwen3:32b：中文和代码，大约 20GB。70B 也放得下，但写中文代码仍是 32B 更合适。"
+                else
+                    echo "A100 40GB 最推荐 qwen3:32b：中文和代码，大约 20GB，这张卡放得下。"
+                fi
+                ;;
+            L4) echo "L4 24GB 最推荐 gemma4:26b。中文和代码仍可以改选 qwen3:14b。" ;;
+            G4|H100) echo "${GPU} ${VRAM}GB 最推荐 llama3.1:70b。中文和代码可以改选 qwen3:32b。" ;;
+            *) echo "T4 16GB 最推荐 qwen3:14b：中文和代码，这张卡上最合适。" ;;
+        esac
+    fi
+}
+
+choose_lang() {
+    echo "=== Language / 语言 ==="
+    echo "  1) 中文"
+    echo "  2) English"
+    echo "  0) 退出 / Quit"
     local choice
-    choice=$(ask "选显卡" "1")
+    choice=$(ask "选择 / Choose" "1")
+    case "$choice" in
+        0|q|Q|quit|exit) exit 0 ;;
+        2|en|EN|english|English) UI_LANG=en ;;
+        *) UI_LANG=zh ;;
+    esac
+}
+
+choose_gpu() {
+    local choice choice_prompt bad_choice high_mem_q
+    HIGH_MEM=0
+    echo "=== Colab GPU ==="
+    if [[ "$UI_LANG" == "en" ]]; then
+        echo "The number is compute units per hour. Idle time is billed too. Google changes the price; colab usage is the live rate."
+        echo "  1) T4     16GB     1.32 units/hour"
+        echo "  2) L4     24GB     2.73 units/hour"
+        echo "  3) A100   40GB     9.59 units/hour, high memory 80GB is 13.10"
+        echo "  4) G4     96GB    12.35 units/hour"
+        echo "  5) H100   80GB    about 18 units/hour"
+        echo "  0) Quit"
+        choice_prompt="Choose a GPU"
+        bad_choice="No such option"
+        high_mem_q="Use A100 high memory 80GB? About 13.10 units/hour, otherwise 9.59"
+    else
+        echo "后面的数字是每小时扣掉的计算单元。空闲也扣。Google 会改价，以 colab usage 为准。"
+        echo "  1) T4     16GB     1.32 单元/小时"
+        echo "  2) L4     24GB     2.73 单元/小时"
+        echo "  3) A100   40GB     9.59 单元/小时，高内存 80GB 为 13.10"
+        echo "  4) G4     96GB    12.35 单元/小时"
+        echo "  5) H100   80GB    约 18 单元/小时"
+        echo "  0) 退出"
+        choice_prompt="选显卡"
+        bad_choice="没有这个选项"
+        high_mem_q="A100 要高内存 80GB 吗？约 13.10 单元/小时，否则 9.59"
+    fi
+    choice=$(ask "$choice_prompt" "1")
     case "$choice" in
         0|q|Q|quit|exit) exit 0 ;;
         1|T4|t4) GPU=T4 ;;
@@ -131,30 +224,103 @@ choose_gpu() {
         3|A100|a100) GPU=A100 ;;
         4|G4|g4) GPU=G4 ;;
         5|H100|h100) GPU=H100 ;;
-        *) err "没有这个选项: $choice"; exit 1 ;;
+        *) err "${bad_choice}: $choice"; exit 1 ;;
     esac
     VRAM=$(gpu_vram "$GPU")
-    if [[ "$GPU" == "A100" ]] && ask_yn "A100 要高内存 80GB 吗？约 13.10 单元/小时，否则 9.59" "n"; then
+    if [[ "$GPU" == "A100" ]] && ask_yn "$high_mem_q" "n"; then
         HIGH_MEM=1
         VRAM=80
+    fi
+    echo
+    echo -e "${BOLD}${BRIGHT_YELLOW}★ $(recommend_note)${NC}"
+}
+
+# 把推荐模型挪到菜单第一项，回车的默认值就是 1。
+promote_recommended() {
+    local rec="$1" i
+    local tags=() descs=() rec_desc="" found=0
+    for i in "${!visible_tags[@]}"; do
+        if [[ "${visible_tags[$i]}" == "$rec" ]]; then
+            rec_desc="${visible_desc[$i]}"
+            found=1
+        else
+            tags+=("${visible_tags[$i]}")
+            descs+=("${visible_desc[$i]}")
+        fi
+    done
+    if [[ "$found" != 1 ]]; then
+        return
+    fi
+    if [[ ${#tags[@]} -eq 0 ]]; then
+        visible_tags=("$rec")
+        visible_desc=("$rec_desc")
+    else
+        visible_tags=("$rec" "${tags[@]}")
+        visible_desc=("$rec_desc" "${descs[@]}")
     fi
 }
 
 choose_models() {
     refresh_visible
+    local rec rec_desc i
+    rec=$(recommend_tag)
+    promote_recommended "$rec"
+    rec_desc="${visible_desc[0]}"
     echo
-    echo "=== 开源模型（当前 ${GPU} ${VRAM}GB 放得下的）==="
-    local i
+    if [[ "$UI_LANG" == "en" ]]; then
+        echo -e "${BOLD}${CYAN}=== Open models that fit on ${GPU} ${VRAM}GB ===${NC}"
+        echo
+        echo -e "${BOLD}${BRIGHT_YELLOW}★ Recommended${NC}"
+        echo -e "  ${BOLD}${BRIGHT_GREEN}1) ${rec}${NC}    ${BRIGHT_CYAN}${rec_desc}${NC}"
+        echo -e "  ${YELLOW}$(recommend_note)${NC}"
+        echo -e "  ${BOLD}${BRIGHT_GREEN}Press Enter to install this one${NC}"
+        menu_all="Install all of the above"
+        menu_custom="Custom Ollama tag (any open model; separate several with a comma or space)"
+        menu_back="Back"
+        menu_quit="Quit"
+        menu_ask="Choose. Separate several numbers with a comma or space"
+        custom_ask="Ollama tag, for example qwen3:14b. Separate several with a comma or space"
+        err_range="Number out of range"
+        err_tag="Invalid model tag"
+        warn_custom="Custom model %s is not on the list for this GPU. Download or loading can fail if it does not fit."
+        err_none="No model selected"
+    else
+        echo -e "${BOLD}${CYAN}=== 开源模型（当前 ${GPU} ${VRAM}GB 放得下的）===${NC}"
+        echo
+        echo -e "${BOLD}${BRIGHT_YELLOW}★ 最推荐${NC}"
+        echo -e "  ${BOLD}${BRIGHT_GREEN}1) ${rec}${NC}    ${BRIGHT_CYAN}${rec_desc}${NC}"
+        echo -e "  ${YELLOW}$(recommend_note)${NC}"
+        echo -e "  ${BOLD}${BRIGHT_GREEN}直接回车就装这个${NC}"
+        menu_all="安装上面全部"
+        menu_custom="自己填 Ollama 标签（任何开源模型，多个用逗号或空格）"
+        menu_back="返回上一级"
+        menu_quit="退出"
+        menu_ask="选择，多个编号用逗号或空格"
+        custom_ask="Ollama 标签，例如 qwen3:14b，多个用逗号或空格"
+        err_range="编号超出范围"
+        err_tag="模型标签不合法"
+        warn_custom="自定义模型 %s 不在当前显卡的推荐列表里，显存不够时会下载失败或加载失败"
+        err_none="没有选择模型"
+    fi
+    echo
     for i in "${!visible_tags[@]}"; do
-        printf '  %2d) %-22s %s\n' "$((i + 1))" "${visible_tags[$i]}" "${visible_desc[$i]}"
+        if [[ "$i" == 0 ]]; then
+            printf '  %b%2d) %-22s %s%b\n' "${BOLD}${BRIGHT_GREEN}" "$((i + 1))" "${visible_tags[$i]}" "${visible_desc[$i]}" "$NC"
+        else
+            printf '  %2d) %-22s %s\n' "$((i + 1))" "${visible_tags[$i]}" "${visible_desc[$i]}"
+        fi
     done
-    echo "   a) 安装上面全部"
-    echo "   c) 自己填 Ollama 标签（任何开源模型，多个用逗号或空格）"
-    echo "   0) 退出"
+    echo "   a) ${menu_all}"
+    echo "   c) ${menu_custom}"
+    echo "   b) ${menu_back}"
+    echo "   0) ${menu_quit}"
     local choice
-    choice=$(ask "选择，多个编号用逗号或空格" "1")
+    choice=$(ask "$menu_ask" "1")
     if [[ "$choice" == "0" || "$choice" == "q" || "$choice" == "Q" ]]; then
         exit 0
+    fi
+    if [[ "$choice" == "b" || "$choice" == "B" || "$choice" == "back" ]]; then
+        return 2
     fi
     parse_model_choice "$choice"
 }
@@ -165,6 +331,21 @@ valid_tag() {
 
 parse_model_choice() {
     local raw="$1" token tag
+    if [[ -z "${err_none:-}" ]]; then
+        if [[ "$UI_LANG" == "en" ]]; then
+            custom_ask="Ollama tag, for example qwen3:14b. Separate several with a comma or space"
+            err_range="Number out of range"
+            err_tag="Invalid model tag"
+            warn_custom="Custom model %s is not on the list for this GPU. Download or loading can fail if it does not fit."
+            err_none="No model selected"
+        else
+            custom_ask="Ollama 标签，例如 qwen3:14b，多个用逗号或空格"
+            err_range="编号超出范围"
+            err_tag="模型标签不合法"
+            warn_custom="自定义模型 %s 不在当前显卡的推荐列表里，显存不够时会下载失败或加载失败"
+            err_none="没有选择模型"
+        fi
+    fi
     CHOSEN=()
     raw=${raw//,/ }
     if [[ "$raw" == "a" || "$raw" == "all" || "$raw" == "A" ]]; then
@@ -172,19 +353,19 @@ parse_model_choice() {
         return
     fi
     if [[ "$raw" == "c" || "$raw" == "custom" || "$raw" == "C" ]]; then
-        raw=$(ask "Ollama 标签，例如 qwen3:14b，多个用逗号或空格")
+        raw=$(ask "$custom_ask")
         raw=${raw//,/ }
     fi
     for token in $raw; do
         if [[ "$token" =~ ^[0-9]+$ ]]; then
             if (( token < 1 || token > ${#visible_tags[@]} )); then
-                err "编号超出范围: $token"
+                err "${err_range}: $token"
                 exit 1
             fi
             CHOSEN+=("${visible_tags[$((token - 1))]}")
         else
             if ! valid_tag "$token"; then
-                err "模型标签不合法: $token"
+                err "${err_tag}: $token"
                 exit 1
             fi
             known=0
@@ -195,13 +376,14 @@ parse_model_choice() {
                 fi
             done
             if [[ "$known" == 0 ]]; then
-                warn "自定义模型 $token 不在当前显卡的推荐列表里，显存不够时会下载失败或加载失败"
+                # shellcheck disable=SC2059
+                warn "$(printf "$warn_custom" "$token")"
             fi
             CHOSEN+=("$token")
         fi
     done
     if [[ ${#CHOSEN[@]} -eq 0 ]]; then
-        err "没有选择模型"
+        err "$err_none"
         exit 1
     fi
 }
@@ -209,7 +391,11 @@ parse_model_choice() {
 ensure_key() {
     local key="${HOME}/.ssh/id_ed25519"
     if [[ ! -f "$key" ]]; then
-        info "生成 ${key}（colab ssh 默认只认 ed25519）"
+        if [[ "$UI_LANG" == "en" ]]; then
+            info "Creating ${key}. colab ssh only accepts ed25519."
+        else
+            info "生成 ${key}（colab ssh 默认只认 ed25519）"
+        fi
         mkdir -p "${HOME}/.ssh"
         chmod 700 "${HOME}/.ssh"
         ssh-keygen -t ed25519 -f "$key" -N "" -C "${USER}@google-colab"
@@ -229,13 +415,28 @@ find_python() {
 
 install_aider() {
     local py venv="${CONFIG_DIR}/.venv"
-    py=$(find_python) || { err "本机没有 python3，装不了 aider"; exit 1; }
+    py=$(find_python) || {
+        if [[ "$UI_LANG" == "en" ]]; then
+            err "No python3 on this machine, so aider cannot be installed"
+        else
+            err "本机没有 python3，装不了 aider"
+        fi
+        exit 1
+    }
     if [[ ! -x "${venv}/bin/aider" ]]; then
-        info "安装 aider（用本地项目改代码）"
+        if [[ "$UI_LANG" == "en" ]]; then
+            info "Installing aider, which edits code in the local project"
+        else
+            info "安装 aider（用本地项目改代码）"
+        fi
         "$py" -m venv "$venv"
         "$venv/bin/pip" install -U pip aider-chat
     else
-        ok "aider 已安装"
+        if [[ "$UI_LANG" == "en" ]]; then
+            ok "aider is already installed"
+        else
+            ok "aider 已安装"
+        fi
     fi
 }
 
@@ -254,38 +455,238 @@ if (( VRAM >= 40 )); then
     CTX=16384
 fi
 
-if [[ -t 0 && -z "$MODEL_ARG" && "$INSTALL_ALL" == 0 ]]; then
-    if [[ "$GPU_SET" == 0 ]]; then
-        choose_gpu
+CONNECT=0
+PREPARED=0
+
+prepare_colab() {
+    if [[ "$PREPARED" == 1 ]]; then
+        return
     fi
-    CTX=8192
+    setup_proxy
+    ensure_colab
+    ensure_key
+    mkdir -p "$CONFIG_DIR"
+    PREPARED=1
+}
+
+load_session_lines() {
+    SESS_NAMES=()
+    SESS_LINES=()
+    local raw line name
+    raw=$("$COLAB_BIN" sessions 2>/dev/null || true)
+    while IFS= read -r line; do
+        [[ "$line" == \[* ]] || continue
+        name=${line%%]*}
+        name=${name#\[}
+        [[ -n "$name" && "$name" != "?" ]] || continue
+        SESS_NAMES+=("$name")
+        SESS_LINES+=("$line")
+    done <<<"$raw"
+}
+
+apply_session_line() {
+    local line="$1" hw shape
+    SESSION=${line%%]*}
+    SESSION=${SESSION#\[}
+    hw=$(printf '%s\n' "$line" | sed -n 's/.*Hardware: \([^|]*\).*/\1/p')
+    shape=$(printf '%s\n' "$line" | sed -n 's/.*Shape: \([^|]*\).*/\1/p')
+    hw=$(printf '%s' "$hw" | awk '{$1=$1; print}')
+    shape=$(printf '%s' "$shape" | awk '{$1=$1; print}')
+    GPU=$(printf '%s' "$hw" | tr '[:lower:]' '[:upper:]')
+    VRAM=$(gpu_vram "$GPU")
+    HIGH_MEM=0
+    if [[ "$shape" == *High-RAM* ]]; then
+        HIGH_MEM=1
+        if [[ "$GPU" == "A100" ]]; then
+            VRAM=80
+        fi
+    fi
+    if [[ "$VRAM" == 0 ]]; then
+        VRAM=16
+    fi
+}
+
+# 有正在运行的机器时，先问连上去还是新开。多台必须指定编号。0 表示连接。
+choose_existing_or_new() {
+    load_session_lines
+    if [[ ${#SESS_NAMES[@]} -eq 0 ]]; then
+        return 1
+    fi
+    local i choice prompt
+    while true; do
+        echo
+        if [[ "$UI_LANG" == "en" ]]; then
+            echo "=== Running VMs ==="
+            prompt="Connect to one, or n for a new VM"
+        else
+            echo "=== 已有机器 ==="
+            prompt="连接哪一台，或 n 新开"
+        fi
+        for i in "${!SESS_NAMES[@]}"; do
+            if [[ "$UI_LANG" == "en" ]]; then
+                echo "  $((i + 1))) connect ${SESS_NAMES[$i]}"
+            else
+                echo "  $((i + 1))) 连接 ${SESS_NAMES[$i]}"
+            fi
+            echo "      ${SESS_LINES[$i]}"
+        done
+        if [[ "$UI_LANG" == "en" ]]; then
+            echo "  n) Start a new VM"
+            echo "  0) Quit"
+        else
+            echo "  n) 新开一台"
+            echo "  0) 退出"
+        fi
+        if [[ ${#SESS_NAMES[@]} -eq 1 ]]; then
+            choice=$(ask "$prompt" "1")
+        else
+            choice=$(ask "$prompt")
+        fi
+        case "$choice" in
+            0|q|Q|quit|exit) exit 0 ;;
+            n|N|new) return 1 ;;
+        esac
+        if [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= ${#SESS_NAMES[@]} )); then
+            apply_session_line "${SESS_LINES[$((choice - 1))]}"
+            return 0
+        fi
+        for i in "${!SESS_NAMES[@]}"; do
+            if [[ "$choice" == "${SESS_NAMES[$i]}" ]]; then
+                apply_session_line "${SESS_LINES[$i]}"
+                return 0
+            fi
+        done
+        if [[ "$UI_LANG" == "en" ]]; then
+            err "No such VM: $choice"
+        else
+            err "没有这台机器: $choice"
+        fi
+    done
+}
+
+save_connected_config() {
+    local chosen_session="$SESSION" chosen_gpu="$GPU" chosen_vram="$VRAM"
+    local prev_base="" prev_chat="" prev_code="" result
+    if [[ -f "$CONFIG_FILE" ]]; then
+        # shellcheck disable=SC1090
+        source "$CONFIG_FILE"
+        prev_base=${BASE_MODEL:-}
+        prev_chat=${CHAT_MODEL:-}
+        prev_code=${CODE_MODEL:-}
+    fi
+    SESSION=$chosen_session
+    GPU=$chosen_gpu
+    VRAM=$chosen_vram
     if (( VRAM >= 40 )); then
         CTX=16384
+    else
+        CTX=8192
     fi
-    choose_models
+    BASE_MODEL=$prev_base
+    CHAT_MODEL=$prev_chat
+    CODE_MODEL=$prev_code
+    result=$(mktemp)
+    if "$COLAB_BIN" download -s "$SESSION" /tmp/google-colab-result.env "$result" >/dev/null 2>&1; then
+        # shellcheck disable=SC1090
+        source "$result"
+        SESSION=$chosen_session
+        GPU=$chosen_gpu
+        VRAM=$chosen_vram
+    fi
+    rm -f "$result"
+    cat >"$CONFIG_FILE" <<EOF
+SESSION=$(printf '%q' "$SESSION")
+GPU=$(printf '%q' "$GPU")
+VRAM=$(printf '%q' "$VRAM")
+CTX=$(printf '%q' "$CTX")
+BASE_MODEL=$(printf '%q' "$BASE_MODEL")
+CHAT_MODEL=$(printf '%q' "$CHAT_MODEL")
+CODE_MODEL=$(printf '%q' "$CODE_MODEL")
+EOF
+}
+
+if [[ -t 0 && "$LANG_SET" == 0 ]]; then
+    choose_lang
+fi
+
+if [[ -t 0 && -z "$MODEL_ARG" && "$INSTALL_ALL" == 0 ]]; then
+    prepare_colab
+    if choose_existing_or_new; then
+        CONNECT=1
+    fi
+fi
+
+if [[ "$CONNECT" == 1 ]]; then
+    save_connected_config
+    echo
+    if [[ "$UI_LANG" == "en" ]]; then
+        echo -e "${BOLD}${BRIGHT_GREEN}============================================${NC}"
+        echo -e "${BOLD}${BRIGHT_GREEN}  ★  CONNECTED    ${GPU}  ${VRAM}GB  session ${SESSION}${NC}"
+        echo -e "${BOLD}${BRIGHT_GREEN}============================================${NC}"
+        echo "Opening a shell on this VM. Type exit to leave."
+        echo "After you leave, edit local code with: cd your-project && colab-code"
+    else
+        echo -e "${BOLD}${BRIGHT_GREEN}============================================${NC}"
+        echo -e "${BOLD}${BRIGHT_GREEN}  ★  已连接    ${GPU}  ${VRAM}GB  会话 ${SESSION}${NC}"
+        echo -e "${BOLD}${BRIGHT_GREEN}============================================${NC}"
+        echo "正在进入这台机器的终端。输入 exit 离开。"
+        echo "离开之后，改本机代码用: cd 你的项目 && colab-code"
+    fi
+    echo
+    exec "$COLAB_BIN" ssh -s "$SESSION"
+fi
+
+if [[ -t 0 && -z "$MODEL_ARG" && "$INSTALL_ALL" == 0 ]]; then
+    while true; do
+        if [[ "$GPU_SET" == 0 ]]; then
+            choose_gpu
+        fi
+        CTX=8192
+        if (( VRAM >= 40 )); then
+            CTX=16384
+        fi
+        if choose_models; then
+            break
+        fi
+        GPU_SET=0
+    done
 elif [[ "$INSTALL_ALL" == 1 ]]; then
     refresh_visible
     CHOSEN=("${visible_tags[@]}")
 else
     refresh_visible
-    parse_model_choice "${MODEL_ARG:-1}"
+    if [[ -n "$MODEL_ARG" ]]; then
+        parse_model_choice "$MODEL_ARG"
+    else
+        parse_model_choice "$(recommend_tag)"
+    fi
 fi
 
 SESSION=$(session_name_for "$GPU")
-info "显卡 ${GPU}（${VRAM}GB），会话 ${SESSION}，上下文 ${CTX}"
-info "模型: ${CHOSEN[*]}"
+if [[ "$UI_LANG" == "en" ]]; then
+    info "GPU ${GPU} (${VRAM}GB), session ${SESSION}, context ${CTX}"
+    info "Models: ${CHOSEN[*]}"
+else
+    info "显卡 ${GPU}（${VRAM}GB），会话 ${SESSION}，上下文 ${CTX}"
+    info "模型: ${CHOSEN[*]}"
+fi
 
-setup_proxy
-ensure_colab
-ensure_key
-mkdir -p "$CONFIG_DIR"
+prepare_colab
 
 sessions=$("$COLAB_BIN" sessions 2>&1 || true)
 if printf '%s\n' "$sessions" | grep -q "^\[${SESSION}\]"; then
-    ok "复用已有会话"
+    if [[ "$UI_LANG" == "en" ]]; then
+        ok "Reusing the existing session"
+    else
+        ok "复用已有会话"
+    fi
     printf '%s\n' "$sessions" | grep "^\[${SESSION}\]" || true
 else
-    info "新建 ${GPU} 会话"
+    if [[ "$UI_LANG" == "en" ]]; then
+        info "Creating a ${GPU} session"
+    else
+        info "新建 ${GPU} 会话"
+    fi
     new_args=(new -s "$SESSION" --gpu "$GPU")
     if [[ "$HIGH_MEM" == 1 ]]; then
         new_args+=(--high-mem)
@@ -293,18 +694,39 @@ else
     "$COLAB_BIN" "${new_args[@]}"
 fi
 
+echo
+if [[ "$UI_LANG" == "en" ]]; then
+    echo -e "${BOLD}${BRIGHT_GREEN}============================================${NC}"
+    echo -e "${BOLD}${BRIGHT_GREEN}  ★  OPENED    ${GPU}  ${VRAM}GB  session ${SESSION}${NC}"
+    echo -e "${BOLD}${BRIGHT_GREEN}============================================${NC}"
+else
+    echo -e "${BOLD}${BRIGHT_GREEN}============================================${NC}"
+    echo -e "${BOLD}${BRIGHT_GREEN}  ★  开通成功    ${GPU}  ${VRAM}GB  会话 ${SESSION}${NC}"
+    echo -e "${BOLD}${BRIGHT_GREEN}============================================${NC}"
+fi
+echo
+
 ENV_LOCAL=$(mktemp)
 {
     printf 'MODELS=%q\n' "${CHOSEN[*]}"
     printf 'CTX=%q\n' "$CTX"
+    printf 'UI_LANG=%q\n' "$UI_LANG"
 } >"$ENV_LOCAL"
 
-info "上传初始化脚本"
+if [[ "$UI_LANG" == "en" ]]; then
+    info "Uploading the init script"
+else
+    info "上传初始化脚本"
+fi
 "$COLAB_BIN" upload -s "$SESSION" "$ENV_LOCAL" /tmp/google-colab.env
 "$COLAB_BIN" upload -s "$SESSION" "$DIR/remote-init.sh" /tmp/remote-init.sh
 rm -f "$ENV_LOCAL"
 
-info "在机器上安装环境并下载模型。模型大约几 GB 到几十 GB。"
+if [[ "$UI_LANG" == "en" ]]; then
+    info "Installing the environment and downloading models. A model is a few GB to tens of GB."
+else
+    info "在机器上安装环境并下载模型。模型大约几 GB 到几十 GB。"
+fi
 printf '%s\n' '!bash /tmp/remote-init.sh' | "$COLAB_BIN" exec -s "$SESSION" --timeout 0
 
 RESULT=$(mktemp)
@@ -326,22 +748,75 @@ CHAT_MODEL=$(printf '%q' "$CHAT_MODEL")
 CODE_MODEL=$(printf '%q' "$CODE_MODEL")
 EOF
 
-cat <<EOF
-
-$(ok "这台 ${GPU} 已经可以用。")
-
-  登录:   colab ssh -s ${SESSION}
-  对话:   进去后执行 chat
-  测速:   speedtest
-  改本地项目:
-          cd 你的项目
-          colab-code
-
-编程模型: ${CODE_MODEL}
-接口只在虚拟机的 127.0.0.1:11434，colab-code 会把它转到本机。
-Colab 同时只允许一条 SSH。开着 colab ssh 时要先退出，再跑 colab-code。
-会话大约 24 小时后会被清掉，重新运行:
-
-  bash ${DIR}/setup.sh
-
-EOF
+echo
+if [[ "$UI_LANG" == "en" ]]; then
+    echo -e "${BOLD}${BRIGHT_GREEN}============================================${NC}"
+    echo -e "${BOLD}${BRIGHT_GREEN}  ★  READY    ${GPU}  ${VRAM}GB  session ${SESSION}${NC}"
+    echo -e "${BOLD}${BRIGHT_GREEN}============================================${NC}"
+    echo
+    echo -e "Coding model: ${BOLD}${CODE_MODEL}${NC}"
+    echo
+    echo -e "${BOLD}Commands${NC}"
+    echo -e "  ${BRIGHT_CYAN}colab ssh -s ${SESSION}${NC}"
+    echo "      Open a shell on this VM."
+    echo -e "  ${BRIGHT_CYAN}chat${NC}"
+    echo "      After you log in, talk to the model."
+    echo -e "  ${BRIGHT_CYAN}speedtest${NC}"
+    echo "      After you log in, test this VM's network speed."
+    echo -e "  ${BRIGHT_CYAN}cd your-project && colab-code${NC}"
+    echo "      Use the model on this VM to edit code on your Mac. Steps are below."
+    echo -e "  ${BRIGHT_CYAN}colab sessions${NC}"
+    echo "      List VMs that are still running."
+    echo -e "  ${BRIGHT_CYAN}colab usage${NC}"
+    echo "      Show how many compute units you have left."
+    echo -e "  ${BRIGHT_CYAN}colab stop -s ${SESSION}${NC}"
+    echo "      Shut this VM down and stop the hourly charge."
+    echo
+    echo -e "${BOLD}Edit code on this Mac${NC}"
+    echo "  1. Quit colab ssh first. Colab allows only one SSH, and colab-code needs it."
+    echo "  2. cd into the project directory on this Mac. Do not cd on the VM."
+    echo -e "  3. Run ${BRIGHT_CYAN}colab-code${NC}. To start from one file: ${BRIGHT_CYAN}colab-code src/main.py${NC}"
+    echo "  4. Type what you want changed, in English or Chinese. It edits the files in that directory."
+    echo "  5. Type /undo to undo the last edit, and /exit to quit."
+    echo "  The model stays on the VM. colab-code only forwards 127.0.0.1:11434 to this Mac."
+    echo "  For another editor, run colab-code --tunnel and point it at http://127.0.0.1:11434/v1"
+    echo "     Model name: ${CODE_MODEL}. Leave that window open."
+    echo
+    echo "The VM is wiped after about 24 hours. Run this again when you need it:"
+    echo "  bash ${DIR}/setup.sh"
+else
+    echo -e "${BOLD}${BRIGHT_GREEN}============================================${NC}"
+    echo -e "${BOLD}${BRIGHT_GREEN}  ★  全部完成    ${GPU}  ${VRAM}GB  会话 ${SESSION}${NC}"
+    echo -e "${BOLD}${BRIGHT_GREEN}============================================${NC}"
+    echo
+    echo -e "编程模型: ${BOLD}${CODE_MODEL}${NC}"
+    echo
+    echo -e "${BOLD}命令${NC}"
+    echo -e "  ${BRIGHT_CYAN}colab ssh -s ${SESSION}${NC}"
+    echo "      登录这台虚拟机的终端。"
+    echo -e "  ${BRIGHT_CYAN}chat${NC}"
+    echo "      登录之后和模型对话。"
+    echo -e "  ${BRIGHT_CYAN}speedtest${NC}"
+    echo "      登录之后测试这台机器的网速。"
+    echo -e "  ${BRIGHT_CYAN}cd 你的项目 && colab-code${NC}"
+    echo "      用这台机器上的模型改你 Mac 上的代码。步骤在下面。"
+    echo -e "  ${BRIGHT_CYAN}colab sessions${NC}"
+    echo "      查看还开着哪些机器。"
+    echo -e "  ${BRIGHT_CYAN}colab usage${NC}"
+    echo "      查看还剩多少计算单元。"
+    echo -e "  ${BRIGHT_CYAN}colab stop -s ${SESSION}${NC}"
+    echo "      关掉这台机器，停止按小时扣点。"
+    echo
+    echo -e "${BOLD}改本机代码${NC}"
+    echo "  1. 先退出 colab ssh。Colab 同时只允许一条 SSH，colab-code 要用这一条。"
+    echo "  2. 在 Mac 上进入项目目录，不是在虚拟机里 cd。"
+    echo -e "  3. 运行 ${BRIGHT_CYAN}colab-code${NC}。只改一个文件就写 ${BRIGHT_CYAN}colab-code src/main.py${NC}"
+    echo "  4. 用中文或英文说明要改什么。它会直接改这个目录里的文件。"
+    echo "  5. 输入 /undo 撤销上一次修改，输入 /exit 退出。"
+    echo "  模型还在虚拟机上。colab-code 只是把 127.0.0.1:11434 转到这台 Mac。"
+    echo "  想用别的编辑器，就运行 colab-code --tunnel，把接口设为 http://127.0.0.1:11434/v1"
+    echo "     模型名是 ${CODE_MODEL}。这个窗口不要关。"
+    echo
+    echo "这台机器大约 24 小时后会被清掉。还要用就重新运行:"
+    echo "  bash ${DIR}/setup.sh"
+fi

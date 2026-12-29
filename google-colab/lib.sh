@@ -5,7 +5,66 @@ GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 RED='\033[0;31m'
 CYAN='\033[0;36m'
+BOLD='\033[1m'
+BRIGHT_GREEN='\033[1;92m'
+BRIGHT_YELLOW='\033[1;93m'
+BRIGHT_CYAN='\033[1;96m'
 NC='\033[0m'
+
+# zh 或 en。setup.sh 每次运行都可以改。
+UI_LANG="${UI_LANG:-zh}"
+
+t() {
+    local key="$1"
+    shift
+    if [[ "$UI_LANG" == "en" ]]; then
+        case "$key" in
+            empty_input) printf 'This cannot be empty. Try again.' ;;
+            proxy_off) printf 'The local proxy is off. Start Clash Verge or Furious.' ;;
+            colab_missing) printf 'colab was not found: %s' "$1" ;;
+            colab_run_setup) printf 'Run setup.sh first. It installs Colab and signs in.' ;;
+            no_python_dist) printf 'No usable Python 3.10–3.12, and there is no prebuilt package for this system.' ;;
+            download_py) printf 'Downloading Python 3.12. The Python already on this machine cannot install the Colab CLI.' ;;
+            bad_python_tar) printf 'The Python 3.12 archive has no python/bin/python3.' ;;
+            no_python_cli) printf 'No usable Python, so the Colab CLI cannot be installed.' ;;
+            install_cli) printf 'Installing the Google Colab CLI into %s' "$1" ;;
+            cli_broken) printf 'The Colab CLI still does not run after installation.' ;;
+            cli_installed) printf 'Colab CLI installed: %s' "$1" ;;
+            logged_in) printf 'Colab is signed in: %s' "$1" ;;
+            whoami_failed) printf 'A Colab login is stored, but colab whoami did not return an account. Check the proxy and run this again.' ;;
+            login_need_tty) printf 'Colab is not signed in. Run this script again in a terminal.' ;;
+            login_need_tty2) printf 'Colab prints a link. Sign in in the browser, then paste the code back here.' ;;
+            login_start) printf 'Colab is not signed in. Next is its own sign-in: open the link, sign in, and paste the code.' ;;
+            logged_in_ok) printf 'Colab is signed in' ;;
+            cli_ready) printf 'Colab CLI is installed: %s' "$1" ;;
+            cli_install_start) printf 'No working colab command was found. Installing it.' ;;
+            *) printf '%s' "$key" ;;
+        esac
+    else
+        case "$key" in
+            empty_input) printf '不能为空，请重新输入' ;;
+            proxy_off) printf '本机代理没开。先打开 Clash Verge 或 Furious。' ;;
+            colab_missing) printf '找不到 colab：%s' "$1" ;;
+            colab_run_setup) printf '先运行 setup.sh，它会安装并登录' ;;
+            no_python_dist) printf '没有能用的 Python 3.10–3.12，当前系统也没有现成的安装包' ;;
+            download_py) printf '下载 Python 3.12（本机现有的 Python 装不了 Colab CLI）' ;;
+            bad_python_tar) printf 'Python 3.12 压缩包里没有 python/bin/python3' ;;
+            no_python_cli) printf '没有可用的 Python，装不了 Colab CLI' ;;
+            install_cli) printf '安装 Google Colab CLI 到 %s' "$1" ;;
+            cli_broken) printf 'Colab CLI 装完后仍无法运行' ;;
+            cli_installed) printf 'Colab CLI 已安装：%s' "$1" ;;
+            logged_in) printf 'Colab 已登录: %s' "$1" ;;
+            whoami_failed) printf '本机有 Colab 登录信息，但 colab whoami 没有返回账号。请检查代理后再运行。' ;;
+            login_need_tty) printf 'Colab 还没登录。请在终端里重新运行本脚本。' ;;
+            login_need_tty2) printf 'Colab 会给出一个链接，用浏览器登录后，把页面上的授权码粘贴回来。' ;;
+            login_start) printf 'Colab 还没登录。下面按它自己的方式授权：打开链接，登录后把授权码粘贴回来。' ;;
+            logged_in_ok) printf 'Colab 已登录' ;;
+            cli_ready) printf 'Colab CLI 已安装：%s' "$1" ;;
+            cli_install_start) printf '没有找到可用的 colab，开始安装' ;;
+            *) printf '%s' "$key" ;;
+        esac
+    fi
+}
 
 info() { echo -e "${CYAN}[INFO]${NC} $*"; }
 ok()   { echo -e "${GREEN}[OK]${NC} $*"; }
@@ -28,7 +87,7 @@ ask() {
                 echo "$var"
                 return
             fi
-            warn "不能为空，请重新输入"
+            warn "$(t empty_input)"
         done
     fi
 }
@@ -49,7 +108,7 @@ setup_proxy() {
         http_url="http://127.0.0.1:10809"
         socks_url="socks5h://127.0.0.1:10808"
     else
-        err "本机代理没开。先打开 Clash Verge 或 Furious。"
+        err "$(t proxy_off)"
         exit 1
     fi
     export http_proxy="$http_url" https_proxy="$http_url"
@@ -61,8 +120,8 @@ setup_proxy() {
 
 need_colab() {
     if [[ ! -x "$COLAB_BIN" ]]; then
-        err "找不到 colab：$COLAB_BIN"
-        err "先运行 setup.sh，它会安装并登录"
+        err "$(t colab_missing "$COLAB_BIN")"
+        err "$(t colab_run_setup)"
         exit 1
     fi
 }
@@ -110,7 +169,7 @@ install_python312() {
         Linux-x86_64) triple="x86_64-unknown-linux-gnu" ;;
         Linux-aarch64|Linux-arm64) triple="aarch64-unknown-linux-gnu" ;;
         *)
-            err "没有能用的 Python 3.10–3.12，当前系统也没有现成的安装包"
+            err "$(t no_python_dist)"
             exit 1
             ;;
     esac
@@ -120,13 +179,13 @@ install_python312() {
         return 0
     fi
     url="https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.12.16+20261201-${triple}-install_only.tar.gz"
-    info "下载 Python 3.12（本机现有的 Python 装不了 Colab CLI）"
+    info "$(t download_py)"
     tmp=$(mktemp -d)
     curl -fL --retry 3 -o "${tmp}/py.tgz" "$url"
     tar -xzf "${tmp}/py.tgz" -C "$tmp"
     if [[ ! -x "${tmp}/python/bin/python3" ]]; then
         rm -rf "$tmp"
-        err "Python 3.12 压缩包里没有 python/bin/python3"
+        err "$(t bad_python_tar)"
         exit 1
     fi
     mkdir -p "${HOME}/.local/share"
@@ -161,10 +220,10 @@ install_colab_cli() {
     fi
     py="$COLAB_PY"
     if [[ -z "$py" || ! -x "$py" ]]; then
-        err "没有可用的 Python，装不了 Colab CLI"
+        err "$(t no_python_cli)"
         exit 1
     fi
-    info "安装 Google Colab CLI 到 ${venv}"
+    info "$(t install_cli "$venv")"
     "$py" -m venv "$venv"
     pip="${venv}/bin/python"
     "$pip" -m pip install -U pip
@@ -180,10 +239,10 @@ install_colab_cli() {
     ln -sfn "${venv}/bin/colab" "${HOME}/.local/bin/colab"
     COLAB_BIN="${HOME}/.local/bin/colab"
     if ! "$COLAB_BIN" version >/dev/null 2>&1; then
-        err "Colab CLI 装完后仍无法运行"
+        err "$(t cli_broken)"
         exit 1
     fi
-    ok "Colab CLI 已安装：$("$COLAB_BIN" version 2>/dev/null | tr -d '\r')"
+    ok "$(t cli_installed "$("$COLAB_BIN" version 2>/dev/null | tr -d '\r')")"
 }
 
 # 只判断钥匙串里的令牌能不能用，不弹出登录。0 表示已经登录。
@@ -240,27 +299,27 @@ ensure_colab_login() {
     if colab_token_valid; then
         email=$("$COLAB_BIN" whoami 2>/dev/null | awk -F: '/^Email:/ {gsub(/^[ \t]+/, "", $2); print $2; exit}')
         if [[ -n "$email" && "$email" != *unavailable* ]]; then
-            ok "Colab 已登录: ${email}"
+            ok "$(t logged_in "$email")"
             return 0
         fi
-        err "本机有 Colab 登录信息，但 colab whoami 没有返回账号。请检查代理后再运行。"
+        err "$(t whoami_failed)"
         exit 1
     fi
     if [[ ! -t 0 ]]; then
-        err "Colab 还没登录。请在终端里重新运行本脚本。"
-        err "Colab 会给出一个链接，用浏览器登录后，把页面上的授权码粘贴回来。"
+        err "$(t login_need_tty)"
+        err "$(t login_need_tty2)"
         exit 1
     fi
-    info "Colab 还没登录。下面按它自己的方式授权：打开链接，登录后把授权码粘贴回来。"
+    info "$(t login_start)"
     "$COLAB_BIN" whoami
-    ok "Colab 已登录"
+    ok "$(t logged_in_ok)"
 }
 
 ensure_colab() {
     if resolve_colab_bin && "$COLAB_BIN" version >/dev/null 2>&1; then
-        ok "Colab CLI 已安装：$("$COLAB_BIN" version 2>/dev/null | tr -d '\r')"
+        ok "$(t cli_ready "$("$COLAB_BIN" version 2>/dev/null | tr -d '\r')")"
     else
-        info "没有找到可用的 colab，开始安装"
+        info "$(t cli_install_start)"
         install_colab_cli
     fi
     ensure_colab_login
