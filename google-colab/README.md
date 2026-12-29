@@ -22,7 +22,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/doubleDimple/shell-tools/mas
 
 然后问两件事：
 
-1. 显卡。默认 T4。Ultra 5x 大约 1000 个单元，T4 按大约 1.3 单元/小时可以开满一个月。
+1. 显卡。默认 T4。每一项标着每小时扣掉的计算单元，选 `0` 退出。Ultra 5x 大约 1000 个单元，T4 按 1.32 单元/小时大约能开满一个月。
 2. 模型。列出当前显卡放得下的开源模型，可以多选、选全部，或者自己填任意 Ollama 标签。
 
 不交互：

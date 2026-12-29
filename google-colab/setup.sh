@@ -114,14 +114,18 @@ refresh_visible() {
 
 choose_gpu() {
     echo "=== Colab GPU ==="
-    echo "  1) T4     16GB   每月大约能开满（Ultra 5x 约 1.3 单元/小时）"
-    echo "  2) L4     24GB"
-    echo "  3) A100   40GB，可加高内存变成 80GB"
-    echo "  4) G4     96GB"
-    echo "  5) H100   80GB"
+    echo "后面的数字是每小时扣掉的计算单元。空闲也扣。Google 会改价，以 colab usage 为准。"
+    echo "  1) T4     16GB     1.32 单元/小时"
+    echo "  2) L4     24GB     2.73 单元/小时"
+    echo "  3) A100   40GB     9.59 单元/小时，高内存 80GB 为 13.10"
+    echo "  4) G4     96GB    12.35 单元/小时"
+    echo "  5) H100   80GB    约 18 单元/小时"
+    echo "  0) 退出"
+    echo "T4、L4、A100、G4 是 2026-12 的实测。H100 只有 2026-07 的约 18，之后没有新的数。"
     local choice
     choice=$(ask "选显卡" "1")
     case "$choice" in
+        0|q|Q|quit|exit) exit 0 ;;
         1|T4|t4) GPU=T4 ;;
         2|L4|l4) GPU=L4 ;;
         3|A100|a100) GPU=A100 ;;
@@ -130,7 +134,7 @@ choose_gpu() {
         *) err "没有这个选项: $choice"; exit 1 ;;
     esac
     VRAM=$(gpu_vram "$GPU")
-    if [[ "$GPU" == "A100" ]] && ask_yn "A100 要高内存 80GB 吗？" "n"; then
+    if [[ "$GPU" == "A100" ]] && ask_yn "A100 要高内存 80GB 吗？约 13.10 单元/小时，否则 9.59" "n"; then
         HIGH_MEM=1
         VRAM=80
     fi
@@ -146,8 +150,12 @@ choose_models() {
     done
     echo "   a) 安装上面全部"
     echo "   c) 自己填 Ollama 标签（任何开源模型，多个用逗号或空格）"
+    echo "   0) 退出"
     local choice
     choice=$(ask "选择，多个编号用逗号或空格" "1")
+    if [[ "$choice" == "0" || "$choice" == "q" || "$choice" == "Q" ]]; then
+        exit 0
+    fi
     parse_model_choice "$choice"
 }
 
