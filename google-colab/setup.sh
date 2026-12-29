@@ -920,6 +920,7 @@ else
         create_label="正在向 Google 申请 ${GPU}"
     fi
     echo
+    create_drawn=0
     while kill -0 "$create_pid" 2>/dev/null; do
         create_elapsed=$(( $(date +%s) - create_start ))
         if (( create_elapsed < 60 )); then
@@ -933,9 +934,16 @@ else
         create_filled=$(( create_pct / 5 ))
         create_bar=$(printf '%*s' "$create_filled" '' | tr ' ' '█')
         create_empty=$(printf '%*s' "$((20 - create_filled))" '' | tr ' ' '░')
-        printf '\r  %b%s%s  %3d%%  %3ds  %s%b' \
-            "${BRIGHT_CYAN}" "$create_bar" "$create_empty" \
-            "$create_pct" "$create_elapsed" "$create_label" "${NC}"
+        if [[ "${create_drawn:-0}" == 0 ]]; then
+            printf '  %b%s%s  %3d%%  %3ds  %s%b\033[K\n' \
+                "${BRIGHT_CYAN}" "$create_bar" "$create_empty" \
+                "$create_pct" "$create_elapsed" "$create_label" "${NC}"
+            create_drawn=1
+        else
+            printf '\033[1A\r  %b%s%s  %3d%%  %3ds  %s%b\033[K\n' \
+                "${BRIGHT_CYAN}" "$create_bar" "$create_empty" \
+                "$create_pct" "$create_elapsed" "$create_label" "${NC}"
+        fi
         sleep 1
     done
     if wait "$create_pid"; then
@@ -945,9 +953,15 @@ else
     fi
     create_elapsed=$(( $(date +%s) - create_start ))
     if [[ "$create_status" == 0 ]]; then
-        printf '\r  %b%s  100%%  %3ds  %s%b\n' \
-            "${BRIGHT_GREEN}" "$(printf '%*s' 20 '' | tr ' ' '█')" \
-            "$create_elapsed" "$create_label" "${NC}"
+        if [[ "$create_drawn" == 0 ]]; then
+            printf '  %b%s  100%%  %3ds  %s%b\033[K\n' \
+                "${BRIGHT_GREEN}" "$(printf '%*s' 20 '' | tr ' ' '█')" \
+                "$create_elapsed" "$create_label" "${NC}"
+        else
+            printf '\033[1A\r  %b%s  100%%  %3ds  %s%b\033[K\n' \
+                "${BRIGHT_GREEN}" "$(printf '%*s' 20 '' | tr ' ' '█')" \
+                "$create_elapsed" "$create_label" "${NC}"
+        fi
         grep -E 'READY|ready|Creating session' "$create_log" || true
     else
         printf '\n'

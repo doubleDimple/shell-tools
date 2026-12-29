@@ -7,6 +7,29 @@ export DEBIAN_FRONTEND=noninteractive
 # colab exec 不是终端，stdout 会攒着不刷。阶段提示走 stderr，马上能看见。
 info() { printf '\n[init] %s\n' "$*" >&2; }
 
+# 进度画在同一行。colab exec 要看到换行才会把内容送出来，所以用上移一行再重画。
+PROGRESS_DRAWN=0
+progress_line() {
+    if [[ "$PROGRESS_DRAWN" == 0 ]]; then
+        printf '  %s\033[K\n' "$1" >&2
+        PROGRESS_DRAWN=1
+    else
+        printf '\033[1A\r  %s\033[K\n' "$1" >&2
+    fi
+}
+progress_reset() {
+    PROGRESS_DRAWN=0
+}
+progress_bar() {
+    local pct="$1" label="$2" filled empty bar
+    if (( pct < 0 )); then pct=0; fi
+    if (( pct > 100 )); then pct=100; fi
+    filled=$(( pct / 5 ))
+    bar=$(printf '%*s' "$filled" '' | tr ' ' '█')
+    empty=$(printf '%*s' "$((20 - filled))" '' | tr ' ' '░')
+    progress_line "${bar}${empty}  ${pct}%  ${label}"
+}
+
 if [[ "$(id -u)" -ne 0 ]]; then
     echo "需要 root，当前是 $(id -un)" >&2
     exit 1
@@ -21,8 +44,8 @@ CTX=${CTX:-8192}
 UI_LANG=${UI_LANG:-}
 
 info "安装基础软件包"
-apt-get update -y
-apt-get install -y \
+apt-get update -y -o APT::Get::Show-Progress=false
+apt-get install -y -o APT::Get::Show-Progress=false \
     ca-certificates curl wget git vim nano htop tree unzip zip \
     net-tools dnsutils build-essential gnupg lsb-release pciutils zstd
 
@@ -68,11 +91,37 @@ BASHRC_EOF
     fi
 fi
 
+download_file() {
+    local url="$1" dest="$2" label="$3" pid start elapsed pct
+    info "$label"
+    progress_reset
+    curl -fL --retry 3 -sS -o "$dest" "$url" &
+    pid=$!
+    start=$(date +%s)
+    elapsed=0
+    while kill -0 "$pid" 2>/dev/null; do
+        elapsed=$(( $(date +%s) - start ))
+        pct=$(( elapsed * 90 / 30 ))
+        if (( pct > 90 )); then
+            pct=90
+        fi
+        progress_bar "$pct" "${elapsed}s  ${label}"
+        sleep 1
+    done
+    if ! wait "$pid"; then
+        echo "下载失败: $url" >&2
+        exit 1
+    fi
+    progress_bar 100 "${elapsed}s  下载完成"
+    progress_reset
+}
+
 if ! command -v speedtest >/dev/null 2>&1; then
-    info "安装 speedtest"
     tmp=$(mktemp -d)
-    curl -fL --retry 3 -o "$tmp/speedtest.tgz" \
-        https://install.speedtest.net/app/cli/ookla-speedtest-1.2.0-linux-x86_64.tgz
+    download_file \
+        "https://install.speedtest.net/app/cli/ookla-speedtest-1.2.0-linux-x86_64.tgz" \
+        "$tmp/speedtest.tgz" \
+        "下载 speedtest"
     tar -xzf "$tmp/speedtest.tgz" -C "$tmp"
     install -m 755 "$tmp/speedtest" /usr/local/bin/speedtest
     rm -rf "$tmp"
@@ -80,10 +129,11 @@ fi
 speedtest --version
 
 if ! command -v ollama >/dev/null 2>&1; then
-    info "安装 Ollama"
     tmp=$(mktemp -d)
-    curl -fL --retry 3 -o "$tmp/ollama.tar.zst" \
-        https://github.com/ollama/ollama/releases/latest/download/ollama-linux-amd64.tar.zst
+    download_file \
+        "https://github.com/ollama/ollama/releases/latest/download/ollama-linux-amd64.tar.zst" \
+        "$tmp/ollama.tar.zst" \
+        "下载 Ollama"
     tar --zstd -C /usr -xf "$tmp/ollama.tar.zst"
     rm -rf "$tmp"
 fi
@@ -105,22 +155,23 @@ nohup env \
 echo $! >/var/run/ollama.pid
 ready=0
 info "等待 Ollama 就绪"
+progress_reset
 for i in $(seq 1 60); do
     if curl -sf --max-time 2 http://127.0.0.1:11434/api/version >/dev/null; then
         ready=1
         break
     fi
-    if (( i % 3 == 0 )); then
-        filled=$(( i * 20 / 60 ))
-        if (( filled > 18 )); then
-            filled=18
-        fi
-        bar=$(printf '%*s' "$filled" '' | tr ' ' '█')
-        empty=$(printf '%*s' "$((20 - filled))" '' | tr ' ' '░')
-        printf '  %s%s  %3ds  正在启动 Ollama\n' "$bar" "$empty" "$i"
+    pct=$(( i * 90 / 60 ))
+    if (( pct > 90 )); then
+        pct=90
     fi
+    progress_bar "$pct" "${i}s  正在启动 Ollama"
     sleep 1
 done
+if [[ "$ready" == 1 ]]; then
+    progress_bar 100 "Ollama 已就绪"
+fi
+progress_reset
 if [[ "$ready" != 1 ]]; then
     echo "Ollama 没有启动。日志：" >&2
     tail -n 40 /var/log/ollama.log >&2 || true
@@ -211,9 +262,10 @@ except Exception as exc:
 layers = {}
 last_pct = -1
 saw_bytes = False
+bar_drawn = False
 
 def emit(done, total, label, final=False):
-    global last_pct
+    global last_pct, bar_drawn
     if not total:
         return
     pct = 100 if final else min(99, int(done * 100 / total))
@@ -224,7 +276,13 @@ def emit(done, total, label, final=False):
     last_pct = pct
     filled = min(20, pct // 5)
     bar = "█" * filled + "░" * (20 - filled)
-    print(f"  {bar} {pct:3d}%  {human(done)}/{human(total)}  {label}", flush=True)
+    prefix = "" if not bar_drawn else "\033[1A\r"
+    bar_drawn = True
+    print(
+        f"{prefix}  {bar} {pct:3d}%  {human(done)}/{human(total)}  {label}\033[K",
+        file=sys.stderr,
+        flush=True,
+    )
 
 with resp:
     for raw in resp:
@@ -289,7 +347,7 @@ exec ollama run ${CHAT_MODEL} "\$@"
 EOF
 chmod 755 /usr/local/bin/chat
 
-info "试跑 ${CHAT_MODEL}。第一次要把模型载入显存，下面每 3 秒更新一次"
+info "试跑 ${CHAT_MODEL}。第一次要把模型载入显存，进度在同一行更新"
 python3 - "$CHAT_MODEL" <<'PY'
 import json, sys, threading, time, urllib.request
 
@@ -297,20 +355,30 @@ model = sys.argv[1]
 started = time.time()
 stop = False
 got = False
+drawn = False
+lock = threading.Lock()
 
 def show(pct, label):
+    global drawn
     pct = max(0, min(100, int(pct)))
     filled = min(20, pct // 5)
     bar = "█" * filled + "░" * (20 - filled)
     elapsed = int(time.time() - started)
-    print(f"  {bar} {pct:3d}%  {elapsed:3d}s  {label}", flush=True)
+    with lock:
+        prefix = "" if not drawn else "\033[1A\r"
+        drawn = True
+        print(
+            f"{prefix}  {bar} {pct:3d}%  {elapsed:3d}s  {label}\033[K",
+            file=sys.stderr,
+            flush=True,
+        )
 
 def beat():
     while not stop:
         elapsed = int(time.time() - started)
         pct = min(90, elapsed * 90 // 90)
         show(pct, "正在把模型载入显存")
-        time.sleep(3)
+        time.sleep(1)
 
 threading.Thread(target=beat, daemon=True).start()
 body = json.dumps({
