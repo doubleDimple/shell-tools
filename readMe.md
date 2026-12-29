@@ -80,3 +80,13 @@ bash <(curl -fsSL https://raw.githubusercontent.com/doubleDimple/shell-tools/mas
 ```
 
 目录：[`ssh-setup/`](./ssh-setup/)
+
+## google-colab · 一键开 Colab GPU 并改本地项目
+
+选择显卡和开源模型，在 Colab 上装好 Ollama。本机用 `colab-code` 把模型接到当前项目。
+
+```bash
+bash google-colab/setup.sh
+```
+
+目录：[`google-colab/`](./google-colab/)
