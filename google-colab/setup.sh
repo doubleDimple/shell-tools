@@ -906,7 +906,53 @@ else
     if [[ "$HIGH_MEM" == 1 ]]; then
         new_args+=(--high-mem)
     fi
-    "$COLAB_BIN" "${new_args[@]}"
+    create_log=$(mktemp)
+    "$COLAB_BIN" "${new_args[@]}" >"$create_log" 2>&1 &
+    create_pid=$!
+    create_start=$(date +%s)
+    create_elapsed=0
+    if [[ "$UI_LANG" == "en" ]]; then
+        create_label="Asking Google for ${GPU}"
+    else
+        create_label="正在向 Google 申请 ${GPU}"
+    fi
+    echo
+    while kill -0 "$create_pid" 2>/dev/null; do
+        create_elapsed=$(( $(date +%s) - create_start ))
+        if (( create_elapsed < 60 )); then
+            create_pct=$(( create_elapsed * 70 / 60 ))
+        else
+            create_pct=$(( 70 + (create_elapsed - 60) * 20 / 120 ))
+        fi
+        if (( create_pct > 90 )); then
+            create_pct=90
+        fi
+        create_filled=$(( create_pct / 5 ))
+        create_bar=$(printf '%*s' "$create_filled" '' | tr ' ' '█')
+        create_empty=$(printf '%*s' "$((20 - create_filled))" '' | tr ' ' '░')
+        printf '\r  %b%s%s  %3d%%  %3ds  %s%b' \
+            "${BRIGHT_CYAN}" "$create_bar" "$create_empty" \
+            "$create_pct" "$create_elapsed" "$create_label" "${NC}"
+        sleep 1
+    done
+    if wait "$create_pid"; then
+        create_status=0
+    else
+        create_status=$?
+    fi
+    create_elapsed=$(( $(date +%s) - create_start ))
+    if [[ "$create_status" == 0 ]]; then
+        printf '\r  %b%s  100%%  %3ds  %s%b\n' \
+            "${BRIGHT_GREEN}" "$(printf '%*s' 20 '' | tr ' ' '█')" \
+            "$create_elapsed" "$create_label" "${NC}"
+        grep -E 'READY|ready|Creating session' "$create_log" || true
+    else
+        printf '\n'
+        cat "$create_log" >&2
+        rm -f "$create_log"
+        exit "$create_status"
+    fi
+    rm -f "$create_log"
 fi
 
 echo
