@@ -894,6 +894,224 @@ else
     fi
 fi
 
+# 申请一次。成功返回 0。失败返回 1，日志在 ALLOCATE_LOG，退出码在 ALLOCATE_STATUS。
+try_allocate_once() {
+    local new_args create_log create_pid create_start create_elapsed
+    local create_label create_drawn=0 create_pct create_filled
+    local create_bar create_empty create_full
+    new_args=(new -s "$SESSION" --gpu "$GPU")
+    if [[ "$HIGH_MEM" == 1 ]]; then
+        new_args+=(--high-mem)
+    fi
+    create_log=$(mktemp)
+    ALLOCATE_LOG=$create_log
+    "$COLAB_BIN" "${new_args[@]}" >"$create_log" 2>&1 &
+    create_pid=$!
+    create_start=$(date +%s)
+    if [[ "$UI_LANG" == "en" ]]; then
+        create_label="Asking Google for ${GPU}"
+    else
+        create_label="正在向 Google 申请 ${GPU}"
+    fi
+    echo
+    while kill -0 "$create_pid" 2>/dev/null; do
+        create_elapsed=$(( $(date +%s) - create_start ))
+        if (( create_elapsed < 60 )); then
+            create_pct=$(( create_elapsed * 70 / 60 ))
+        else
+            create_pct=$(( 70 + (create_elapsed - 60) * 20 / 120 ))
+        fi
+        if (( create_pct > 90 )); then
+            create_pct=90
+        fi
+        create_filled=$(( create_pct / 5 ))
+        create_bar=$(repeat_char '#' "$create_filled")
+        create_empty=$(repeat_char '-' "$((20 - create_filled))")
+        if [[ "$create_drawn" == 0 ]]; then
+            printf '  %b[%s%s]  %3d%%  %3ds  %s%b\033[K\n' \
+                "${BRIGHT_CYAN}" "$create_bar" "$create_empty" \
+                "$create_pct" "$create_elapsed" "$create_label" "${NC}"
+            create_drawn=1
+        else
+            printf '\033[1A\r  %b[%s%s]  %3d%%  %3ds  %s%b\033[K\n' \
+                "${BRIGHT_CYAN}" "$create_bar" "$create_empty" \
+                "$create_pct" "$create_elapsed" "$create_label" "${NC}"
+        fi
+        sleep 1
+    done
+    if wait "$create_pid"; then
+        ALLOCATE_STATUS=0
+    else
+        ALLOCATE_STATUS=$?
+    fi
+    create_elapsed=$(( $(date +%s) - create_start ))
+    if [[ "$ALLOCATE_STATUS" == 0 ]]; then
+        create_full=$(repeat_char '#' 20)
+        if [[ "$create_drawn" == 0 ]]; then
+            printf '  %b[%s]  100%%  %3ds  %s%b\033[K\n' \
+                "${BRIGHT_GREEN}" "$create_full" \
+                "$create_elapsed" "$create_label" "${NC}"
+        else
+            printf '\033[1A\r  %b[%s]  100%%  %3ds  %s%b\033[K\n' \
+                "${BRIGHT_GREEN}" "$create_full" \
+                "$create_elapsed" "$create_label" "${NC}"
+        fi
+        grep -E 'READY|ready|Creating session' "$create_log" || true
+        return 0
+    fi
+    return 1
+}
+
+session_is_up() {
+    local i
+    load_session_lines
+    if [[ ${#SESS_NAMES[@]} -eq 0 ]]; then
+        return 1
+    fi
+    for i in "${SESS_NAMES[@]}"; do
+        if [[ "$i" == "$SESSION" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Google 暂时没有这张卡，或网关 502/503/504、分配超时。这类失败可以再试。
+allocation_retryable() {
+    local log="$1"
+    grep -Eiq 'HTTP 50[234]|capacity|temporarily unavailable|Allocation refused|timed out|precondition failed' "$log"
+}
+
+wait_before_retry() {
+    local left="$1" label
+    if [[ "$UI_LANG" == "en" ]]; then
+        label="Next try for ${GPU} in"
+    else
+        label="循环开机，下次申请 ${GPU} 还要"
+    fi
+    while (( left > 0 )); do
+        if [[ "$UI_LANG" == "en" ]]; then
+            printf '\r  %b%s %ds. Ctrl+C to stop.%b\033[K' \
+                "${BRIGHT_CYAN}" "$label" "$left" "${NC}"
+        else
+            printf '\r  %b%s %d 秒。Ctrl+C 停止。%b\033[K' \
+                "${BRIGHT_CYAN}" "$label" "$left" "${NC}"
+        fi
+        sleep 1
+        left=$((left - 1))
+    done
+    printf '\r\033[K'
+}
+
+# 问继续开机还是循环开机。结果写到 ALLOCATE_CHOICE：once、loop、quit。
+choose_allocate_retry() {
+    local choice log="$1"
+    while true; do
+        echo
+        if [[ "$UI_LANG" == "en" ]]; then
+            warn "Not enough capacity. Google could not allocate ${GPU}."
+            if grep -q 'Terms of Service' "$log"; then
+                warn "If this account is new, open https://colab.research.google.com/ and accept the Terms of Service, then continue."
+            fi
+            echo "  1) Start again now"
+            echo "  2) Keep starting until one is free (every ${ALLOCATE_RETRY_SECONDS}s, Ctrl+C to stop)"
+            echo "  0) Quit"
+            choice=$(ask "Choose" "1")
+        else
+            warn "容量不足，暂时申请不到 ${GPU}。"
+            if grep -q 'Terms of Service' "$log"; then
+                warn "如果是第一次用这个账号，先用浏览器打开 https://colab.research.google.com/ 同意服务条款，然后再继续。"
+            fi
+            echo "  1) 继续开机（马上再试一次）"
+            echo "  2) 循环开机（每 ${ALLOCATE_RETRY_SECONDS} 秒自动再试，直到申请到，Ctrl+C 停止）"
+            echo "  0) 退出"
+            choice=$(ask "选择" "1")
+        fi
+        case "$choice" in
+            1|y|Y|yes|YES) ALLOCATE_CHOICE=once; return 0 ;;
+            2|l|L|loop) ALLOCATE_CHOICE=loop; return 0 ;;
+            0|q|Q|n|N|quit|exit) ALLOCATE_CHOICE=quit; return 0 ;;
+            *)
+                if [[ "$UI_LANG" == "en" ]]; then
+                    err "No such option: $choice"
+                else
+                    err "没有这个选项: $choice"
+                fi
+                ;;
+        esac
+    done
+}
+
+# 申请不到机器时不退出。交互终端里可以再试一次，或循环重试直到成功。
+allocate_new_session() {
+    local attempt=1 loop=0 retryable status
+    ALLOCATE_RETRY_SECONDS=30
+    while true; do
+        if (( attempt > 1 )) && session_is_up; then
+            if [[ "$UI_LANG" == "en" ]]; then
+                ok "Session ${SESSION} is already running"
+            else
+                ok "会话 ${SESSION} 已经开好了"
+            fi
+            return 0
+        fi
+        if (( attempt > 1 )); then
+            if [[ "$UI_LANG" == "en" ]]; then
+                info "Attempt ${attempt}: asking Google for ${GPU}"
+            else
+                info "第 ${attempt} 次申请 ${GPU}"
+            fi
+        fi
+        if try_allocate_once; then
+            rm -f "$ALLOCATE_LOG"
+            return 0
+        fi
+        if session_is_up; then
+            rm -f "$ALLOCATE_LOG"
+            if [[ "$UI_LANG" == "en" ]]; then
+                ok "Session ${SESSION} is already running"
+            else
+                ok "会话 ${SESSION} 已经开好了"
+            fi
+            return 0
+        fi
+        printf '\n'
+        status=$ALLOCATE_STATUS
+        if [[ "$loop" == 1 && "$attempt" -gt 1 ]] && allocation_retryable "$ALLOCATE_LOG"; then
+            if [[ "$UI_LANG" == "en" ]]; then
+                warn "Still no ${GPU} capacity."
+            else
+                warn "容量不足，暂时还是申请不到 ${GPU}。"
+            fi
+            rm -f "$ALLOCATE_LOG"
+            wait_before_retry "$ALLOCATE_RETRY_SECONDS"
+            attempt=$((attempt + 1))
+            continue
+        fi
+        cat "$ALLOCATE_LOG" >&2
+        if allocation_retryable "$ALLOCATE_LOG"; then
+            retryable=1
+        else
+            retryable=0
+        fi
+        if [[ "$retryable" == 0 || ! -t 0 ]]; then
+            rm -f "$ALLOCATE_LOG"
+            exit "$status"
+        fi
+        choose_allocate_retry "$ALLOCATE_LOG"
+        rm -f "$ALLOCATE_LOG"
+        case "$ALLOCATE_CHOICE" in
+            quit) exit "$status" ;;
+            loop)
+                loop=1
+                wait_before_retry "$ALLOCATE_RETRY_SECONDS"
+                ;;
+            once) ;;
+        esac
+        attempt=$((attempt + 1))
+    done
+}
+
 SESSION=$(session_name_for "$GPU")
 if [[ "$UI_LANG" == "en" ]]; then
     info "GPU ${GPU} (${VRAM}GB), session ${SESSION}, context ${CTX}"
@@ -919,72 +1137,7 @@ else
     else
         info "新建 ${GPU} 会话"
     fi
-    new_args=(new -s "$SESSION" --gpu "$GPU")
-    if [[ "$HIGH_MEM" == 1 ]]; then
-        new_args+=(--high-mem)
-    fi
-    create_log=$(mktemp)
-    "$COLAB_BIN" "${new_args[@]}" >"$create_log" 2>&1 &
-    create_pid=$!
-    create_start=$(date +%s)
-    create_elapsed=0
-    if [[ "$UI_LANG" == "en" ]]; then
-        create_label="Asking Google for ${GPU}"
-    else
-        create_label="正在向 Google 申请 ${GPU}"
-    fi
-    echo
-    create_drawn=0
-    while kill -0 "$create_pid" 2>/dev/null; do
-        create_elapsed=$(( $(date +%s) - create_start ))
-        if (( create_elapsed < 60 )); then
-            create_pct=$(( create_elapsed * 70 / 60 ))
-        else
-            create_pct=$(( 70 + (create_elapsed - 60) * 20 / 120 ))
-        fi
-        if (( create_pct > 90 )); then
-            create_pct=90
-        fi
-        create_filled=$(( create_pct / 5 ))
-        create_bar=$(repeat_char '#' "$create_filled")
-        create_empty=$(repeat_char '-' "$((20 - create_filled))")
-        if [[ "${create_drawn:-0}" == 0 ]]; then
-            printf '  %b[%s%s]  %3d%%  %3ds  %s%b\033[K\n' \
-                "${BRIGHT_CYAN}" "$create_bar" "$create_empty" \
-                "$create_pct" "$create_elapsed" "$create_label" "${NC}"
-            create_drawn=1
-        else
-            printf '\033[1A\r  %b[%s%s]  %3d%%  %3ds  %s%b\033[K\n' \
-                "${BRIGHT_CYAN}" "$create_bar" "$create_empty" \
-                "$create_pct" "$create_elapsed" "$create_label" "${NC}"
-        fi
-        sleep 1
-    done
-    if wait "$create_pid"; then
-        create_status=0
-    else
-        create_status=$?
-    fi
-    create_elapsed=$(( $(date +%s) - create_start ))
-    if [[ "$create_status" == 0 ]]; then
-        create_full=$(repeat_char '#' 20)
-        if [[ "$create_drawn" == 0 ]]; then
-            printf '  %b[%s]  100%%  %3ds  %s%b\033[K\n' \
-                "${BRIGHT_GREEN}" "$create_full" \
-                "$create_elapsed" "$create_label" "${NC}"
-        else
-            printf '\033[1A\r  %b[%s]  100%%  %3ds  %s%b\033[K\n' \
-                "${BRIGHT_GREEN}" "$create_full" \
-                "$create_elapsed" "$create_label" "${NC}"
-        fi
-        grep -E 'READY|ready|Creating session' "$create_log" || true
-    else
-        printf '\n'
-        cat "$create_log" >&2
-        rm -f "$create_log"
-        exit "$create_status"
-    fi
-    rm -f "$create_log"
+    allocate_new_session
 fi
 
 echo
