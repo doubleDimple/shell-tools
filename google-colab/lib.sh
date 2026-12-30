@@ -67,6 +67,14 @@ t() {
 }
 
 info() { echo -e "${CYAN}[INFO]${NC} $*"; }
+
+repeat_char() {
+    local char="$1" count="$2" i out=""
+    for ((i=0; i<count; i++)); do
+        out+="$char"
+    done
+    printf '%s' "$out"
+}
 ok()   { echo -e "${GREEN}[OK]${NC} $*"; }
 warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
 err()  { echo -e "${RED}[ERR]${NC} $*" >&2; }

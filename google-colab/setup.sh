@@ -35,6 +35,18 @@ if [[ -z "$DIR" || ! -f "$DIR/lib.sh" ]]; then
     chmod 755 "$DIR/setup.sh" "$DIR/code.sh" "$DIR/remote-init.sh"
     exec bash "$DIR/setup.sh" "$@"
 fi
+# 安装要跑很久。若这时改了正在执行的脚本，bash 会读到半截引号然后报 unexpected EOF。
+# 先复制到临时目录再执行，后面的修改不影响这一次。
+if [[ -z "${COLAB_SETUP_SNAPSHOT:-}" ]]; then
+    snap=$(mktemp -d "${TMPDIR:-/tmp}/google-colab-setup.XXXXXX")
+    cp "$DIR/lib.sh" "$DIR/setup.sh" "$DIR/remote-init.sh" "$DIR/code.sh" "$snap/"
+    if [[ -f "$DIR/README.md" ]]; then
+        cp "$DIR/README.md" "$snap/"
+    fi
+    chmod 755 "$snap/setup.sh" "$snap/code.sh" "$snap/remote-init.sh"
+    export COLAB_SETUP_SNAPSHOT=1
+    exec bash "$snap/setup.sh" "$@"
+fi
 # shellcheck disable=SC1091
 source "$DIR/lib.sh"
 
@@ -932,15 +944,15 @@ else
             create_pct=90
         fi
         create_filled=$(( create_pct / 5 ))
-        create_bar=$(printf '%*s' "$create_filled" '' | tr ' ' '█')
-        create_empty=$(printf '%*s' "$((20 - create_filled))" '' | tr ' ' '░')
+        create_bar=$(repeat_char '#' "$create_filled")
+        create_empty=$(repeat_char '-' "$((20 - create_filled))")
         if [[ "${create_drawn:-0}" == 0 ]]; then
-            printf '  %b%s%s  %3d%%  %3ds  %s%b\033[K\n' \
+            printf '  %b[%s%s]  %3d%%  %3ds  %s%b\033[K\n' \
                 "${BRIGHT_CYAN}" "$create_bar" "$create_empty" \
                 "$create_pct" "$create_elapsed" "$create_label" "${NC}"
             create_drawn=1
         else
-            printf '\033[1A\r  %b%s%s  %3d%%  %3ds  %s%b\033[K\n' \
+            printf '\033[1A\r  %b[%s%s]  %3d%%  %3ds  %s%b\033[K\n' \
                 "${BRIGHT_CYAN}" "$create_bar" "$create_empty" \
                 "$create_pct" "$create_elapsed" "$create_label" "${NC}"
         fi
@@ -953,13 +965,14 @@ else
     fi
     create_elapsed=$(( $(date +%s) - create_start ))
     if [[ "$create_status" == 0 ]]; then
+        create_full=$(repeat_char '#' 20)
         if [[ "$create_drawn" == 0 ]]; then
-            printf '  %b%s  100%%  %3ds  %s%b\033[K\n' \
-                "${BRIGHT_GREEN}" "$(printf '%*s' 20 '' | tr ' ' '█')" \
+            printf '  %b[%s]  100%%  %3ds  %s%b\033[K\n' \
+                "${BRIGHT_GREEN}" "$create_full" \
                 "$create_elapsed" "$create_label" "${NC}"
         else
-            printf '\033[1A\r  %b%s  100%%  %3ds  %s%b\033[K\n' \
-                "${BRIGHT_GREEN}" "$(printf '%*s' 20 '' | tr ' ' '█')" \
+            printf '\033[1A\r  %b[%s]  100%%  %3ds  %s%b\033[K\n' \
+                "${BRIGHT_GREEN}" "$create_full" \
                 "$create_elapsed" "$create_label" "${NC}"
         fi
         grep -E 'READY|ready|Creating session' "$create_log" || true

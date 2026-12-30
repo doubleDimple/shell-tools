@@ -20,14 +20,21 @@ progress_line() {
 progress_reset() {
     PROGRESS_DRAWN=0
 }
+repeat_char() {
+    local char="$1" count="$2" i out=""
+    for ((i=0; i<count; i++)); do
+        out+="$char"
+    done
+    printf '%s' "$out"
+}
 progress_bar() {
-    local pct="$1" label="$2" filled empty bar
+    local pct="$1" label="$2" filled bar empty
     if (( pct < 0 )); then pct=0; fi
     if (( pct > 100 )); then pct=100; fi
     filled=$(( pct / 5 ))
-    bar=$(printf '%*s' "$filled" '' | tr ' ' '█')
-    empty=$(printf '%*s' "$((20 - filled))" '' | tr ' ' '░')
-    progress_line "${bar}${empty}  ${pct}%  ${label}"
+    bar=$(repeat_char '#' "$filled")
+    empty=$(repeat_char '-' "$((20 - filled))")
+    progress_line "[${bar}${empty}]  ${pct}%  ${label}"
 }
 
 if [[ "$(id -u)" -ne 0 ]]; then
@@ -275,11 +282,11 @@ def emit(done, total, label, final=False):
         return
     last_pct = pct
     filled = min(20, pct // 5)
-    bar = "█" * filled + "░" * (20 - filled)
+    bar = "#" * filled + "-" * (20 - filled)
     prefix = "" if not bar_drawn else "\033[1A\r"
     bar_drawn = True
     print(
-        f"{prefix}  {bar} {pct:3d}%  {human(done)}/{human(total)}  {label}\033[K",
+        f"{prefix}  [{bar}] {pct:3d}%  {human(done)}/{human(total)}  {label}\033[K",
         file=sys.stderr,
         flush=True,
     )
@@ -347,7 +354,7 @@ exec ollama run ${CHAT_MODEL} "\$@"
 EOF
 chmod 755 /usr/local/bin/chat
 
-info "试跑 ${CHAT_MODEL}。第一次要把模型载入显存，进度在同一行更新"
+info "试跑 ${CHAT_MODEL}"
 python3 - "$CHAT_MODEL" <<'PY'
 import json, sys, threading, time, urllib.request
 
@@ -362,13 +369,13 @@ def show(pct, label):
     global drawn
     pct = max(0, min(100, int(pct)))
     filled = min(20, pct // 5)
-    bar = "█" * filled + "░" * (20 - filled)
+    bar = "#" * filled + "-" * (20 - filled)
     elapsed = int(time.time() - started)
     with lock:
         prefix = "" if not drawn else "\033[1A\r"
         drawn = True
         print(
-            f"{prefix}  {bar} {pct:3d}%  {elapsed:3d}s  {label}\033[K",
+            f"{prefix}  [{bar}] {pct:3d}%  {elapsed:3d}s  {label}\033[K",
             file=sys.stderr,
             flush=True,
         )
