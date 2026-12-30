@@ -627,6 +627,7 @@ stop_one_session() {
             err "没能终止 ${target}"
         fi
     fi
+    return 0
 }
 
 stop_all_sessions() {
@@ -650,6 +651,7 @@ stop_all_sessions() {
             err "没能全部终止"
         fi
     fi
+    return 0
 }
 
 # 有正在运行的机器时，先问连上去、终止，还是新开。多台必须指定编号。0 表示连接。
@@ -667,13 +669,13 @@ choose_existing_or_new() {
                 echo "No VMs are running."
                 echo "  n) Start a new VM"
                 echo "  0) Quit"
-                choice=$(ask "Choose" "n")
+                choice=$(ask "Choose")
             else
                 echo "=== 已有机器 ==="
                 echo "现在没有正在运行的机器。"
                 echo "  n) 新开一台"
                 echo "  0) 退出"
-                choice=$(ask "选择" "n")
+                choice=$(ask "选择")
             fi
             case "$choice" in
                 0|q|Q|quit|exit) exit 0 ;;
@@ -723,8 +725,8 @@ choose_existing_or_new() {
         case "$choice" in
             0|q|Q|quit|exit) exit 0 ;;
             n|N|new) return 1 ;;
-            k|K) stop_one_session; continue ;;
-            a|A) stop_all_sessions; continue ;;
+            k|K) stop_one_session || true; continue ;;
+            a|A) stop_all_sessions || true; continue ;;
         esac
         target=$(pick_session_name "$choice") || true
         if [[ -n "$target" ]]; then
