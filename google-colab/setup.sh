@@ -256,14 +256,36 @@ prepare_colab() {
 load_session_lines() {
     SESS_NAMES=()
     SESS_LINES=()
-    local raw line name
+    SESS_SSH=()
+    SESS_LABELS=()
+    local raw line name endpoint hw
     raw=$("$COLAB_BIN" sessions 2>/dev/null || true)
     while IFS= read -r line; do
         [[ "$line" == \[* ]] || continue
         name=${line%%]*}
         name=${name#\[}
-        [[ -n "$name" && "$name" != "?" ]] || continue
-        SESS_NAMES+=("$name")
+        [[ -n "$name" ]] || continue
+        endpoint=${line#*] }
+        endpoint=${endpoint%%|*}
+        endpoint=$(printf '%s' "$endpoint" | awk '{$1=$1; print}')
+        hw=$(printf '%s\n' "$line" | sed -n 's/.*Hardware: \([^|]*\).*/\1/p')
+        hw=$(printf '%s' "$hw" | awk '{$1=$1; print}')
+        [[ -n "$hw" ]] || hw="?"
+        if [[ "$name" == "?" ]]; then
+            # 服务器上有机器，但本机没有登录信息。colab ssh 进不去，不列出来就没法关掉，新机器也开不了。
+            [[ -n "$endpoint" ]] || continue
+            SESS_NAMES+=("$endpoint")
+            SESS_SSH+=(0)
+            if [[ "$UI_LANG" == "en" ]]; then
+                SESS_LABELS+=("unnamed ${hw}")
+            else
+                SESS_LABELS+=("未命名 ${hw}")
+            fi
+        else
+            SESS_NAMES+=("$name")
+            SESS_SSH+=(1)
+            SESS_LABELS+=("$name")
+        fi
         SESS_LINES+=("$line")
     done <<<"$raw"
 }
@@ -349,14 +371,19 @@ stop_one_session() {
 }
 
 stop_all_sessions() {
-    local confirm
+    local confirm id failed=0
     if [[ "$UI_LANG" == "en" ]]; then
         confirm="Stop all ${#SESS_NAMES[@]} VMs? Their disks will be wiped"
     else
         confirm="终止全部 ${#SESS_NAMES[@]} 台？这些机器的磁盘都会清掉"
     fi
     ask_yn "$confirm" "n" || return
-    if "$COLAB_BIN" stop --all; then
+    for id in "${SESS_NAMES[@]}"; do
+        if ! "$COLAB_BIN" stop -s "$id"; then
+            failed=1
+        fi
+    done
+    if [[ "$failed" == 0 ]]; then
         if [[ "$UI_LANG" == "en" ]]; then
             ok "Stopped every VM"
         else
@@ -417,10 +444,18 @@ choose_existing_or_new() {
             prompt="编号连接，k 终止一台，a 全部终止，n 新开"
         fi
         for i in "${!SESS_NAMES[@]}"; do
-            if [[ "$UI_LANG" == "en" ]]; then
-                echo "  $((i + 1))) connect ${SESS_NAMES[$i]}"
+            if [[ "${SESS_SSH[$i]}" == 1 ]]; then
+                if [[ "$UI_LANG" == "en" ]]; then
+                    echo "  $((i + 1))) connect ${SESS_LABELS[$i]}"
+                else
+                    echo "  $((i + 1))) 连接 ${SESS_LABELS[$i]}"
+                fi
             else
-                echo "  $((i + 1))) 连接 ${SESS_NAMES[$i]}"
+                if [[ "$UI_LANG" == "en" ]]; then
+                    echo "  $((i + 1))) ${SESS_LABELS[$i]} (no SSH login, can only be stopped)"
+                else
+                    echo "  $((i + 1))) ${SESS_LABELS[$i]}（命令行进不去，只能终止）"
+                fi
             fi
             echo "      ${SESS_LINES[$i]}"
         done
@@ -435,10 +470,11 @@ choose_existing_or_new() {
             echo "  n) 新开一台"
             echo "  0) 退出"
         fi
-        if [[ ${#SESS_NAMES[@]} -eq 1 ]]; then
+        if [[ ${#SESS_NAMES[@]} -eq 1 && "${SESS_SSH[0]}" == 1 && "${SESS_LINES[0]}" != *"Hardware: CPU"* ]]; then
             choice=$(ask "$prompt" "1")
         else
-            choice=$(ask "$prompt")
+            # 只剩 CPU，或有一台命令行进不去的机器时，回车应该去新开，而不是连上那台 CPU。
+            choice=$(ask "$prompt" "n")
         fi
         case "$choice" in
             0|q|Q|quit|exit) exit 0 ;;
@@ -450,6 +486,14 @@ choose_existing_or_new() {
         if [[ -n "$target" ]]; then
             for i in "${!SESS_NAMES[@]}"; do
                 if [[ "${SESS_NAMES[$i]}" == "$target" ]]; then
+                    if [[ "${SESS_SSH[$i]}" != 1 ]]; then
+                        if [[ "$UI_LANG" == "en" ]]; then
+                            warn "${SESS_LABELS[$i]} has no SSH login. Stop it with k or a, then choose n to start a new VM."
+                        else
+                            warn "${SESS_LABELS[$i]} 没有登录信息，colab ssh 进不去。先用 k 或 a 关掉，再选 n 新开。"
+                        fi
+                        continue
+                    fi
                     apply_session_line "${SESS_LINES[$i]}"
                     return 0
                 fi
@@ -711,10 +755,59 @@ session_is_up() {
     return 1
 }
 
-# Google 暂时没有这张卡，或网关 502/503/504、分配超时。这类失败可以再试。
+# Google 暂时没有这张卡，或网关 502/503/504、分配超时。名额被旧机器占满不是这类失败。
 allocation_retryable() {
     local log="$1"
-    grep -Eiq 'HTTP 50[234]|capacity|temporarily unavailable|Allocation refused|timed out|precondition failed|NO_RUNTIMES' "$log"
+    if allocation_blocked "$log"; then
+        return 1
+    fi
+    grep -Eiq 'HTTP 50[234]|capacity|temporarily unavailable|timed out|NO_RUNTIMES' "$log"
+}
+
+allocation_blocked() {
+    local log="$1"
+    grep -Eiq 'Too many active sessions|precondition failed|Allocation refused' "$log"
+}
+
+# 旧机器占着名额时，关掉后再申请。关掉了返回 0。
+offer_stop_then_retry() {
+    local choice id
+    load_session_lines
+    echo
+    if [[ "$UI_LANG" == "en" ]]; then
+        warn "Google refused a new ${GPU} because other VMs are already running. This is not a capacity problem."
+    else
+        warn "不是容量不足。已经有别的机器开着，Google 拒绝再开一台 ${GPU}。"
+    fi
+    if [[ ${#SESS_NAMES[@]} -eq 0 ]]; then
+        if [[ "$UI_LANG" == "en" ]]; then
+            echo "No session is listed. Wait a minute and try again, or stop it in the browser."
+        else
+            echo "命令行列不出来。等一分钟再试，或在网页的「正在进行的会话」里终止。"
+        fi
+        return 1
+    fi
+    local i
+    for i in "${!SESS_NAMES[@]}"; do
+        echo "  $((i + 1))) ${SESS_LABELS[$i]}"
+        echo "      ${SESS_LINES[$i]}"
+    done
+    if [[ "$UI_LANG" == "en" ]]; then
+        echo "  1) Stop these VMs, then request ${GPU} again"
+        echo "  0) Quit"
+        choice=$(ask "Choose" "1")
+    else
+        echo "  1) 关掉这些机器，然后重新申请 ${GPU}"
+        echo "  0) 退出"
+        choice=$(ask "选择" "1")
+    fi
+    if [[ "$choice" == "0" || "$choice" == "q" || "$choice" == "Q" ]]; then
+        return 1
+    fi
+    for id in "${SESS_NAMES[@]}"; do
+        "$COLAB_BIN" stop -s "$id" || true
+    done
+    return 0
 }
 
 wait_before_retry() {
@@ -812,6 +905,15 @@ allocate_new_session() {
         fi
         printf '\n'
         status=$ALLOCATE_STATUS
+        if allocation_blocked "$ALLOCATE_LOG"; then
+            if [[ -t 0 ]] && offer_stop_then_retry; then
+                rm -f "$ALLOCATE_LOG"
+                attempt=$((attempt + 1))
+                continue
+            fi
+            rm -f "$ALLOCATE_LOG"
+            exit "$status"
+        fi
         if [[ "$loop" == 1 && "$attempt" -gt 1 ]] && allocation_retryable "$ALLOCATE_LOG"; then
             if [[ "$UI_LANG" == "en" ]]; then
                 warn "Still no ${GPU} capacity."
