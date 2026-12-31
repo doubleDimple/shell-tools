@@ -29,21 +29,21 @@ if [[ -z "$DIR" || ! -f "$DIR/lib.sh" ]]; then
     DIR="${HOME}/.config/google-colab/src"
     mkdir -p "$DIR"
     BASE="https://raw.githubusercontent.com/doubleDimple/shell-tools/master/google-colab"
-    for f in lib.sh setup.sh remote-init.sh code.sh alloc.py README.md; do
+    for f in lib.sh setup.sh init.sh remote-init.sh code.sh alloc.py README.md; do
         curl -fsSL -o "$DIR/$f" "$BASE/$f"
     done
-    chmod 755 "$DIR/setup.sh" "$DIR/code.sh" "$DIR/remote-init.sh" "$DIR/alloc.py"
+    chmod 755 "$DIR/setup.sh" "$DIR/init.sh" "$DIR/code.sh" "$DIR/remote-init.sh" "$DIR/alloc.py"
     exec bash "$DIR/setup.sh" "$@"
 fi
 # 安装要跑很久。若这时改了正在执行的脚本，bash 会读到半截引号然后报 unexpected EOF。
 # 先复制到临时目录再执行，后面的修改不影响这一次。
 if [[ -z "${COLAB_SETUP_SNAPSHOT:-}" ]]; then
     snap=$(mktemp -d "${TMPDIR:-/tmp}/google-colab-setup.XXXXXX")
-    cp "$DIR/lib.sh" "$DIR/setup.sh" "$DIR/remote-init.sh" "$DIR/code.sh" "$DIR/alloc.py" "$snap/"
+    cp "$DIR/lib.sh" "$DIR/setup.sh" "$DIR/init.sh" "$DIR/remote-init.sh" "$DIR/code.sh" "$DIR/alloc.py" "$snap/"
     if [[ -f "$DIR/README.md" ]]; then
         cp "$DIR/README.md" "$snap/"
     fi
-    chmod 755 "$snap/setup.sh" "$snap/code.sh" "$snap/remote-init.sh" "$snap/alloc.py"
+    chmod 755 "$snap/setup.sh" "$snap/init.sh" "$snap/code.sh" "$snap/remote-init.sh" "$snap/alloc.py"
     export COLAB_SETUP_SNAPSHOT=1
     exec bash "$snap/setup.sh" "$@"
 fi
@@ -463,57 +463,6 @@ ensure_key() {
         chmod 700 "${HOME}/.ssh"
         ssh-keygen -t ed25519 -f "$key" -N "" -C "${USER}@google-colab"
     fi
-}
-
-find_python() {
-    local c
-    for c in python3.12 python3.11 python3.13 python3.10 python3; do
-        if command -v "$c" >/dev/null 2>&1; then
-            echo "$c"
-            return
-        fi
-    done
-    return 1
-}
-
-install_aider() {
-    local py venv="${CONFIG_DIR}/.venv"
-    py=$(find_python) || {
-        if [[ "$UI_LANG" == "en" ]]; then
-            err "No python3 on this machine, so aider cannot be installed"
-        else
-            err "本机没有 python3，装不了 aider"
-        fi
-        exit 1
-    }
-    if [[ ! -x "${venv}/bin/aider" ]]; then
-        if [[ "$UI_LANG" == "en" ]]; then
-            info "Installing aider, which edits code in the local project"
-        else
-            info "安装 aider（用本地项目改代码）"
-        fi
-        "$py" -m venv "$venv"
-        "$venv/bin/pip" install -U pip aider-chat
-    else
-        if [[ "$UI_LANG" == "en" ]]; then
-            ok "aider is already installed"
-        else
-            ok "aider 已安装"
-        fi
-    fi
-}
-
-sync_launcher() {
-    mkdir -p "$CONFIG_DIR" "${HOME}/.local/bin"
-    # 从本机配置目录运行时，源和目标是同一个文件，macOS 的 cp 会报 identical 并失败。
-    if [[ "$DIR" != "$CONFIG_DIR" ]]; then
-        cp "$DIR/lib.sh" "$DIR/code.sh" "$DIR/remote-init.sh" "$DIR/setup.sh" "$DIR/alloc.py" "$CONFIG_DIR/"
-    fi
-    cat >"${HOME}/.local/bin/colab-code" <<EOF
-#!/bin/bash
-exec bash "${CONFIG_DIR}/code.sh" "\$@"
-EOF
-    chmod 755 "${HOME}/.local/bin/colab-code" "$CONFIG_DIR"/*.sh "$CONFIG_DIR/alloc.py"
 }
 
 CTX=8192
@@ -1187,135 +1136,12 @@ else
 fi
 echo
 
-ENV_LOCAL=$(mktemp)
-{
-    printf 'MODELS=%q\n' "${CHOSEN[*]}"
-    printf 'CTX=%q\n' "$CTX"
-    printf 'UI_LANG=%q\n' "$UI_LANG"
-} >"$ENV_LOCAL"
-
-if [[ "$UI_LANG" == "en" ]]; then
-    info "Uploading the init script"
-else
-    info "上传初始化脚本"
+# 开通和安装分开。安装在 init.sh 里，机器已经开着时也可以单独再跑。
+init_args=(--session "$SESSION" --gpu "$GPU" --lang "$UI_LANG" --ctx "$CTX" --vram "$VRAM" --model "${CHOSEN[*]}")
+if [[ "$HIGH_MEM" == 1 ]]; then
+    init_args+=(--high-mem)
 fi
-upload_log=$(mktemp)
-if ! "$COLAB_BIN" upload -s "$SESSION" "$ENV_LOCAL" /tmp/google-colab.env >"$upload_log" 2>&1 \
-    || ! "$COLAB_BIN" upload -s "$SESSION" "$DIR/remote-init.sh" /tmp/remote-init.sh >"$upload_log" 2>&1; then
-    cat "$upload_log" >&2
-    rm -f "$upload_log" "$ENV_LOCAL"
-    if [[ "$UI_LANG" == "en" ]]; then
-        err "Failed to upload the init script"
-    else
-        err "初始化脚本上传失败"
-    fi
-    exit 1
-fi
-rm -f "$upload_log" "$ENV_LOCAL"
-if [[ "$UI_LANG" == "en" ]]; then
-    ok "Init script uploaded"
-else
-    ok "初始化脚本已上传"
-fi
-
-if [[ "$UI_LANG" == "en" ]]; then
-    info "Installing the environment and downloading models. A model is a few GB to tens of GB."
-else
-    info "在机器上安装环境并下载模型。模型大约几 GB 到几十 GB。"
-fi
-printf '%s\n' '!bash /tmp/remote-init.sh' | "$COLAB_BIN" exec -s "$SESSION" --timeout 0
-
-RESULT=$(mktemp)
-"$COLAB_BIN" download -s "$SESSION" /tmp/google-colab-result.env "$RESULT" >/dev/null
-# shellcheck disable=SC1090
-source "$RESULT"
-rm -f "$RESULT"
-
-install_aider
-sync_launcher
-
-cat >"$CONFIG_FILE" <<EOF
-SESSION=$(printf '%q' "$SESSION")
-GPU=$(printf '%q' "$GPU")
-VRAM=$(printf '%q' "$VRAM")
-CTX=$(printf '%q' "$CTX")
-BASE_MODEL=$(printf '%q' "$BASE_MODEL")
-CHAT_MODEL=$(printf '%q' "$CHAT_MODEL")
-CODE_MODEL=$(printf '%q' "$CODE_MODEL")
-EOF
-
-echo
-if [[ "$UI_LANG" == "en" ]]; then
-    echo -e "${BOLD}${BRIGHT_GREEN}============================================${NC}"
-    echo -e "${BOLD}${BRIGHT_GREEN}  ★  READY    ${GPU}  ${VRAM}GB  session ${SESSION}${NC}"
-    echo -e "${BOLD}${BRIGHT_GREEN}============================================${NC}"
-    echo
-    echo -e "Coding model: ${BOLD}${CODE_MODEL}${NC}"
-    echo
-    echo -e "${BOLD}Commands${NC}"
-    echo -e "  ${BRIGHT_CYAN}colab ssh -s ${SESSION}${NC}"
-    echo "      Open a shell on this VM."
-    echo -e "  ${BRIGHT_CYAN}chat${NC}"
-    echo "      After you log in, talk to the model."
-    echo -e "  ${BRIGHT_CYAN}speedtest${NC}"
-    echo "      After you log in, test this VM's network speed."
-    echo -e "  ${BRIGHT_CYAN}cd your-project && colab-code${NC}"
-    echo "      Use the model on this VM to edit code on your Mac. Steps are below."
-    echo -e "  ${BRIGHT_CYAN}colab sessions${NC}"
-    echo "      List VMs that are still running."
-    echo -e "  ${BRIGHT_CYAN}colab usage${NC}"
-    echo "      Show how many compute units you have left."
-    echo -e "  ${BRIGHT_CYAN}colab stop -s ${SESSION}${NC}"
-    echo "      Shut this VM down and stop the hourly charge."
-    echo
-    echo -e "${BOLD}Edit code on this Mac${NC}"
-    echo "  1. Quit colab ssh first. Colab allows only one SSH, and colab-code needs it."
-    echo "  2. cd into the project directory on this Mac. Do not cd on the VM."
-    echo -e "  3. Run ${BRIGHT_CYAN}colab-code${NC}. To start from one file: ${BRIGHT_CYAN}colab-code src/main.py${NC}"
-    echo "  4. Type what you want changed, in English or Chinese. It edits the files in that directory."
-    echo "  5. Type /undo to undo the last edit, and /exit to quit."
-    echo "  The model stays on the VM. colab-code only forwards 127.0.0.1:11434 to this Mac."
-    echo "  For another editor, run colab-code --tunnel and point it at http://127.0.0.1:11434/v1"
-    echo "     Model name: ${CODE_MODEL}. Leave that window open."
-    echo
-    echo "The VM is wiped after about 24 hours. Run this again when you need it:"
-    echo "  bash ${DIR}/setup.sh"
-else
-    echo -e "${BOLD}${BRIGHT_GREEN}============================================${NC}"
-    echo -e "${BOLD}${BRIGHT_GREEN}  ★  全部完成    ${GPU}  ${VRAM}GB  会话 ${SESSION}${NC}"
-    echo -e "${BOLD}${BRIGHT_GREEN}============================================${NC}"
-    echo
-    echo -e "编程模型: ${BOLD}${CODE_MODEL}${NC}"
-    echo
-    echo -e "${BOLD}命令${NC}"
-    echo -e "  ${BRIGHT_CYAN}colab ssh -s ${SESSION}${NC}"
-    echo "      登录这台虚拟机的终端。"
-    echo -e "  ${BRIGHT_CYAN}chat${NC}"
-    echo "      登录之后和模型对话。"
-    echo -e "  ${BRIGHT_CYAN}speedtest${NC}"
-    echo "      登录之后测试这台机器的网速。"
-    echo -e "  ${BRIGHT_CYAN}cd 你的项目 && colab-code${NC}"
-    echo "      用这台机器上的模型改你 Mac 上的代码。步骤在下面。"
-    echo -e "  ${BRIGHT_CYAN}colab sessions${NC}"
-    echo "      查看还开着哪些机器。"
-    echo -e "  ${BRIGHT_CYAN}colab usage${NC}"
-    echo "      查看还剩多少计算单元。"
-    echo -e "  ${BRIGHT_CYAN}colab stop -s ${SESSION}${NC}"
-    echo "      关掉这台机器，停止按小时扣点。"
-    echo
-    echo -e "${BOLD}改本机代码${NC}"
-    echo "  1. 先退出 colab ssh。Colab 同时只允许一条 SSH，colab-code 要用这一条。"
-    echo "  2. 在 Mac 上进入项目目录，不是在虚拟机里 cd。"
-    echo -e "  3. 运行 ${BRIGHT_CYAN}colab-code${NC}。只改一个文件就写 ${BRIGHT_CYAN}colab-code src/main.py${NC}"
-    echo "  4. 用中文或英文说明要改什么。它会直接改这个目录里的文件。"
-    echo "  5. 输入 /undo 撤销上一次修改，输入 /exit 退出。"
-    echo "  模型还在虚拟机上。colab-code 只是把 127.0.0.1:11434 转到这台 Mac。"
-    echo "  想用别的编辑器，就运行 colab-code --tunnel，把接口设为 http://127.0.0.1:11434/v1"
-    echo "     模型名是 ${CODE_MODEL}。这个窗口不要关。"
-    echo
-    echo "这台机器大约 24 小时后会被清掉。还要用就重新运行:"
-    echo "  bash ${DIR}/setup.sh"
-fi
+bash "$DIR/init.sh" "${init_args[@]}"
 
 echo
 show_connect_panel

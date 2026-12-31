@@ -24,7 +24,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ ! -f "$CONFIG_FILE" ]]; then
-    err "还没有配置。先运行同目录的 setup.sh"
+    err "还没有配置。机器已经开着就运行 init.sh，否则运行 setup.sh"
     exit 1
 fi
 # shellcheck disable=SC1090
@@ -62,7 +62,7 @@ if ! "$COLAB_BIN" sessions 2>/dev/null | grep -q "^\[${SESSION}\]"; then
 fi
 
 if [[ "$TUNNEL_ONLY" == 0 && ! -x "$AIDER" ]]; then
-    err "没有找到 aider。重新执行 setup.sh，它会装上。"
+    err "没有找到 aider。机器还开着就运行 init.sh，否则运行 setup.sh"
     exit 1
 fi
 

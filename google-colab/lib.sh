@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# google-colab 公共函数。由 setup.sh / code.sh source，不要直接执行。
+# google-colab 公共函数。由 setup.sh / init.sh / code.sh source，不要直接执行。
 
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'

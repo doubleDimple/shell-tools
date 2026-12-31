@@ -2,7 +2,7 @@
 
 在本机一键开一台 Google Colab GPU，装好环境和选中的开源模型，并用它修改本机项目。
 
-Colab 机器大约 24 小时会被回收，磁盘一起清空。之后重新运行 `setup.sh`。
+Colab 机器大约 24 小时会被回收，磁盘一起清空。机器还在就运行 `init.sh`，机器没了就重新运行 `setup.sh`。
 
 ## 一键安装
 
@@ -37,6 +37,17 @@ bash google-colab/setup.sh --gpu A100 --high-mem --model llama3.1:70b
 ```
 
 Qwen3 会再生成一个关掉推理的编程模型，避免思考文字混进代码。
+
+## 机器已经开着
+
+只装环境和开源模型，不再申请新机器：
+
+```bash
+bash google-colab/init.sh
+bash google-colab/init.sh --session l4 --model qwen3:14b
+```
+
+没有开着的机器时，它会提示先开机。有多台时，优先用其中那台 GPU。也可以多选、选全部，或者自己填 Ollama 标签。
 
 ## 改本地项目
 
