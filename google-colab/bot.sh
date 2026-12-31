@@ -16,7 +16,8 @@ fi
 
 if [[ ! -f "$ENV_FILE" ]]; then
     cat >"$ENV_FILE" <<'EOF'
-# 只回复下面名单里的人。名单先留空也可以：机器人会回你的 ID，但不会调用模型。
+# Telegram 只填 TG_BOT_TOKEN 就能私聊。TG_ALLOWED_IDS 留空则谁私聊都回复。
+# 企业微信必须填 BotID 和 Secret。WECOM_ALLOWED_IDS 留空时只回 userid，不调用模型。
 # 多个 ID 用英文逗号分隔。不要把这个文件提交到仓库。
 OLLAMA_MODEL=
 TG_BOT_TOKEN=

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-# 在 Colab 虚拟机上跑。只回复白名单里的人，调用本机 Ollama。
-# Telegram 用长轮询。微信走企业微信智能机器人的出站长连接。
+# 在 Colab 虚拟机上跑，调用本机 Ollama。
+# Telegram 填了 token 就能私聊。企业微信仍按白名单。
+# 微信走企业微信智能机器人的出站长连接。
 # 个人微信没有这种官方接口，这个脚本不登录个人微信。
 import asyncio
 import json
@@ -135,8 +136,10 @@ async def telegram_loop():
         return
     offset = 0
     log("Telegram 长轮询已开始")
-    if not TG_ALLOWED:
-        log("TG_ALLOWED_IDS 还是空的。陌生人只会收到自己的 ID，不会调用模型。")
+    if TG_ALLOWED:
+        log("Telegram 只回复 TG_ALLOWED_IDS 里的人")
+    else:
+        log("Telegram 未设置白名单，私聊都会调用模型")
     while True:
         try:
             data = await asyncio.to_thread(
@@ -160,11 +163,8 @@ async def telegram_loop():
             if not user_id or not text:
                 continue
             chat_id = chat.get("id")
-            if user_id not in TG_ALLOWED:
+            if TG_ALLOWED and user_id not in TG_ALLOWED:
                 log(f"Telegram 未授权 {user_id}")
-                if not TG_ALLOWED:
-                    reply = f"这台机器只回复白名单里的人。你的 Telegram ID 是 {user_id}。"
-                    await asyncio.to_thread(tg_send, chat_id, reply)
                 continue
             if command(text) == "id":
                 await asyncio.to_thread(tg_send, chat_id, f"你的 Telegram ID 是 {user_id}。")

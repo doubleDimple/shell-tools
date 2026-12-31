@@ -83,7 +83,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/doubleDimple/shell-tools/mas
 
 ## google-colab · 一键开 Colab GPU 并改本地项目
 
-选择显卡和开源模型，在 Colab 上装好 Ollama。没有 `colab` 命令会自动安装，没登录会走 Colab 自己的授权。登录后运行 `chat` 自己对话；退出 SSH 后，在本机项目目录运行 `colab-code` 改代码。也可以在虚拟机上跑 `bot.sh`，用 Telegram 或企业微信机器人只回复自己。个人微信不接入。
+选择显卡和开源模型，在 Colab 上装好 Ollama。没有 `colab` 命令会自动安装，没登录会走 Colab 自己的授权。登录后运行 `chat` 自己对话；退出 SSH 后，在本机项目目录运行 `colab-code` 改代码。也可以在虚拟机上跑 `bot.sh`。Telegram 填上机器人 token 就能私聊。企业微信仍按白名单。个人微信不接入。
 
 这台机器只给自己用。它没有公网地址，不要把聊天页面公开到互联网，也不要交给别人调用。会话大约 24 小时回收，磁盘清空，空闲也按小时扣计算单元。
 
