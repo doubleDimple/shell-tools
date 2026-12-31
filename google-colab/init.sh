@@ -53,13 +53,12 @@ INSTALL_ALL=0
 LANG_SET=0
 VRAM_ARG=""
 CTX_ARG=""
-HIGH_MEM=0
 GPU_KNOWN=0
 
 usage() {
     cat <<EOF
-用法: bash init.sh [--lang zh|en] [--session 名字] [--gpu T4] [--model 标签] [--all] [--high-mem]
-Usage: bash init.sh [--lang zh|en] [--session name] [--gpu T4] [--model tag] [--all] [--high-mem]
+用法: bash init.sh [--lang zh|en] [--session 名字] [--gpu T4] [--model 标签] [--all]
+Usage: bash init.sh [--lang zh|en] [--session name] [--gpu T4] [--model tag] [--all]
 
 机器已经开着时运行。它会装环境、Ollama，并下载选中的开源模型。
 Run this after the VM is already up. It installs the environment, Ollama, and the selected models.
@@ -76,7 +75,7 @@ while [[ $# -gt 0 ]]; do
         --ctx) CTX_ARG="$2"; shift 2 ;;
         --model) MODEL_ARG="$2"; shift 2 ;;
         --all) INSTALL_ALL=1; shift ;;
-        --high-mem) HIGH_MEM=1; shift ;;
+        --high-mem) shift ;;  # 兼容旧命令。已开机的 A100 直接检测显存。
         --lang)
             case "$2" in
                 en|EN|english|English) UI_LANG=en ;;
@@ -326,28 +325,34 @@ load_session_lines() {
 }
 
 apply_session_line() {
-    local line="$1" hw shape
+    local line="$1" hw
     SESSION=${line%%]*}
     SESSION=${SESSION#\[}
     hw=$(printf '%s\n' "$line" | sed -n 's/.*Hardware: \([^|]*\).*/\1/p')
-    shape=$(printf '%s\n' "$line" | sed -n 's/.*Shape: \([^|]*\).*/\1/p')
     hw=$(printf '%s' "$hw" | awk '{$1=$1; print}')
-    shape=$(printf '%s' "$shape" | awk '{$1=$1; print}')
     GPU_KNOWN=0
     if [[ -n "$hw" ]]; then
         GPU_KNOWN=1
     fi
     GPU=$(printf '%s' "$hw" | tr '[:lower:]' '[:upper:]')
     VRAM=$(gpu_vram "$GPU")
-    # 会话里已经写了显卡时，后面不再用 --vram 覆盖。
-    if [[ "$shape" == *High-RAM* ]]; then
-        if [[ "$GPU" == "A100" ]]; then
-            VRAM=80
-        fi
-    fi
     if [[ "$VRAM" == 0 && "$GPU" != "CPU" && -n "$GPU" ]]; then
         VRAM=16
     fi
+}
+
+# High-RAM 描述系统内存。模型菜单按 GPU 实测的 MiB 分档，与 remote-init.sh 一致。
+detect_a100_vram() {
+    local output
+    output=$("$COLAB_BIN" exec -s "$SESSION" --timeout 15 <<'PY'
+import subprocess
+print("COLAB_VRAM_MIB=" + subprocess.check_output(
+    ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+    text=True, timeout=10,
+).splitlines()[0].strip())
+PY
+    ) || return 1
+    awk -F= '/^COLAB_VRAM_MIB=[0-9]+\r?$/ && $2 >= 35000 {print ($2 >= 70000 ? 80 : 40); exit}' <<<"$output"
 }
 
 pick_session() {
@@ -520,13 +525,21 @@ if [[ "${GPU_KNOWN:-0}" != 1 ]]; then
         GPU=$(printf '%s' "$GPU_ARG" | tr '[:lower:]' '[:upper:]')
         VRAM=$(gpu_vram "$GPU")
     fi
-    if [[ "$GPU" == A100 && "$HIGH_MEM" == 1 ]]; then VRAM=80; fi
     if [[ -n "$VRAM_ARG" ]]; then
         VRAM=$VRAM_ARG
     fi
     if [[ -z "${GPU:-}" ]]; then
         GPU=${GPU_ARG:-T4}
         VRAM=$(gpu_vram "$GPU")
+    fi
+fi
+if [[ "$GPU" == A100 ]]; then
+    if measured=$(detect_a100_vram) && [[ -n "$measured" ]]; then
+        VRAM=$measured
+    elif [[ "$UI_LANG" == en ]]; then
+        warn "Could not read A100 VRAM. Using ${VRAM} GB for model selection."
+    else
+        warn "无法读取 A100 实际显存，暂按 ${VRAM} GB 筛选模型。"
     fi
 fi
 if [[ -n "$CTX_ARG" ]]; then

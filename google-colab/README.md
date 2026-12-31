@@ -16,11 +16,11 @@ colab-setup --gpu A100 --drive
 
 `--drive` 会启动 Hermes。首次使用会创建备份，以后从同一 Google Drive 中恢复所选智能体缺少的文件。只用 Hermes 时，把表中的 `--drive` 换成 `--hermes`，例如 `colab-setup --gpu H100 --hermes`。
 
-| GPU | 开机或复用同名会话 | 只连接已有会话 |
+| GPU | 开机或复用同名同规格会话 | 只连接已有会话 |
 | --- | --- | --- |
 | T4 | `colab-setup --gpu T4 --drive` | `colab-setup --session t4 --drive` |
 | L4 | `colab-setup --gpu L4 --drive` | `colab-setup --session l4 --drive` |
-| A100 | `colab-setup --gpu A100 --drive` | `colab-setup --session a100 --drive` |
+| A100 标准版 | `colab-setup --gpu A100 --drive` | `colab-setup --session a100 --drive` |
 | A100 高内存 | `colab-setup --gpu A100 --high-mem --drive` | `colab-setup --session a100 --drive` |
 | G4 | `colab-setup --gpu G4 --drive` | `colab-setup --session g4 --drive` |
 | H100 | `colab-setup --gpu H100 --drive` | `colab-setup --session h100 --drive` |
@@ -33,7 +33,9 @@ colab-setup --gpu A100 --drive
 2. 确认网盘有最新 ZIP，另存需要保留的项目文件。决定释放旧机器后再运行 `colab stop -s a100`，**这会清空旧机器的本地磁盘**。
 3. 运行 `colab-setup --gpu H100 --drive`，使用同一 Google 账号授权并恢复智能体。
 
-**A100 标准版与高内存版共用会话名 `a100`**。已有同名会话时会直接复用。要改变规格，请先备份并停止旧会话，再用目标规格开机。[Colab CLI 的 `--high-mem`](https://github.com/googlecolab/google-colab-cli/blob/main/docs/01_session_management.md) 用于申请高 RAM 机型。请在 GPU 终端运行 `nvidia-smi` 确认实际显存。
+**A100 标准版与高内存版共用会话名 `a100`**。`--gpu A100` 请求标准版，加 `--high-mem` 请求高内存版。已有会话规格不符时，脚本会保留原机器并退出。继续用原机器可直接运行 `colab-setup --session a100 --drive`。要换规格，按上面的步骤备份并停止旧会话，再用目标规格开机。
+
+[Colab CLI 的 `--high-mem`](https://github.com/googlecolab/google-colab-cli/blob/main/docs/01_session_management.md#3-machine-shape-shape) 指系统 RAM，不能保证分配到 80 GB 显存。可以在 GPU 终端运行 `nvidia-smi --query-gpu=name,memory.total --format=csv` 核对。申请失败时参见 [A100 开机排查](#a100-开机排查)。
 
 ### 登录 GPU 后直接运行
 
@@ -81,7 +83,7 @@ colab-setup --help
 bash google-colab/setup.sh --hermes
 ```
 
-**已有多台 GPU**，用 `--session` 指定会话。**需要开机**，用 `--gpu` 创建或复用同名会话。机器开着会持续计费。开机时可用的型号见 [Colab CLI 的说明](https://github.com/googlecolab/google-colab-cli/blob/main/docs/01_session_management.md)。
+**已有多台 GPU**，用 `--session` 指定会话。**需要开机**，用 `--gpu` 创建或复用同名同规格会话。机器开着会持续计费。开机时可用的型号见 [Colab CLI 的说明](https://github.com/googlecolab/google-colab-cli/blob/main/docs/01_session_management.md)。
 
 ```bash
 # 在已有 a100 上运行指定模型。未安装时会下载。
@@ -138,7 +140,7 @@ bash google-colab/setup.sh --session a100 --drive-backup
 # 在已有机器上启动并持续备份
 bash google-colab/setup.sh --session a100 --hermes --drive
 
-# 下次开机或复用同名会话，恢复默认智能体并启动
+# 下次开机或复用同规格的 a100 会话，恢复默认智能体并启动
 bash google-colab/setup.sh --gpu A100 --hermes --drive
 
 # 恢复同名智能体，包括只在网盘有备份的智能体
@@ -207,8 +209,8 @@ Colab 条款禁止文件托管、媒体分发，以及和交互式计算无关�
 | --- | --- | --- | --- | --- |
 | T4 | 16GB | 1.32 | 31 天 | `qwen3:14b`，中文和代码 |
 | L4 | 24GB | 2.73 | 15 天 | `gemma4:26b`。中文和代码改 `qwen3:14b` |
-| A100 | 40GB | 9.59 | 4 天 | `qwen3:32b`，大约 20GB |
-| A100 高内存 | 80GB | 13.10 | 3 天 | 仍推荐 `qwen3:32b`。70B 放得下，写中文代码还是 32B |
+| A100 标准版 | 以实测为准 | 9.59 | 4 天 | `qwen3:32b`，大约 20GB |
+| A100 高内存 | 以实测为准 | 13.10 | 3 天 | `qwen3:32b`，实测 80GB 时可选 `llama3.1:70b` |
 | G4 | 96GB | 12.35 | 3 天 | `llama3.1:70b`。中文和代码可改 `qwen3:32b` |
 | H100 | 80GB | 约 18 | 2 天 | `llama3.1:70b`。中文和代码可改 `qwen3:32b` |
 
@@ -216,15 +218,19 @@ Colab 条款禁止文件托管、媒体分发，以及和交互式计算无关�
 
 Qwen3 会再生成一个关掉推理的编程模型，避免思考文字混进代码。
 
-### A100
+### A100 开机排查
 
-标准版的会话名为 `a100`，普通聊天默认使用 `qwen3:32b`。如果计划运行 `llama3.1:70b`，可以申请高内存机型。实际可用显存以 `nvidia-smi` 为准。
+如果标准版能开、高内存版报错，先用 `colab sessions` 查看当前会话。两种规格分别显示为 `Shape: Standard` 和 `Shape: High-RAM`。没有同名会话时，可在 Mac 上申请高内存版并启动 Hermes。
 
 ```bash
-bash google-colab/setup.sh --gpu A100 --high-mem --model llama3.1:70b
+colab-setup --gpu A100 --high-mem --drive
 ```
 
-命令行申请 L4、A100、G4、H100 可能申请不到。网页用的是另一条排队接口，这个脚本登不进去。申请失败时可以马上再试，或每 30 秒循环再试。这个账号第一次用 Colab 时，先用浏览器打开 <https://colab.research.google.com/> 同意服务条款。
+- **`NO_RUNTIMES`** 表示 Google 在这次申请中没有分配到机器。即使账号[具备申请资格](https://developers.google.com/colab/api/reference/rest/v1beta/runtimespecs/list)，依然可能超时。在交互终端输入 `1` 立即重试同一规格，`2` 每 30 秒重试，`3` 重新选择 GPU 或内存规格，`0` 退出。脚本不会自行换卡。循环中可按 Ctrl+C 停止。非交互调用收到 `NO_RUNTIMES` 时返回退出码 3。
+- **规格不符** 时先核对正在计费的机器。脚本不会在不匹配的机器上自动安装模型或挂载 Drive。直接用 `--session a100` 可连接已有会话。
+- **`TOO_MANY_ACTIVE_RUNTIMES`** 表示运行中的会话数量达到上限。直接回车会退出。选择停止列表中所有机器会清空它们的本地磁盘，请先确认已备份。
+
+开机后，Hermes 和普通模型菜单都通过 `nvidia-smi` 读取显存。普通模型菜单无法读取时会提示，并默认按 40 GB 筛选 A100 的模型。首次使用 Colab 的账号需要在[网页](https://colab.research.google.com/)同意服务条款。
 
 ## 一个入口
 
@@ -259,7 +265,7 @@ bash google-colab/setup.sh --gpu T4 --model qwen3:14b
 bash google-colab/setup.sh --gpu T4 --model qwen3:14b,qwen2.5-coder:14b
 bash google-colab/setup.sh --gpu T4 --all
 bash google-colab/setup.sh --gpu A100 --model qwen3:32b
-bash google-colab/setup.sh --gpu A100 --high-mem --model llama3.1:70b
+bash google-colab/setup.sh --gpu A100 --high-mem --model qwen3:32b
 ```
 
 只想装模型、人已经在 GPU 的终端里时，可以单独运行 `remote-init.sh`。不要写成 `curl | bash`，那样终端被脚本占用，就选不了模型。
@@ -320,7 +326,7 @@ colab-code --tunnel
 
 ```bash
 bash test_setup.sh
-python3 -m unittest -v test_hermes test_drive
+python3 -m unittest -v test_alloc test_hermes test_drive
 ```
 
 ## 常用命令

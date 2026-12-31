@@ -9,7 +9,7 @@
 #   bash setup.sh --hermes --session a100
 #   bash setup.sh --gpu A100 --hermes --drive
 #   bash setup.sh --gpu A100 --hermes
-#   bash setup.sh --gpu A100 --high-mem --model llama3.1:70b
+#   bash setup.sh --gpu A100 --high-mem --drive
 set -euo pipefail
 
 ensure_proxy() {
@@ -88,7 +88,7 @@ Colab  /  Ollama + Hermes Agent
   --no-launch       只安装、验证和配置 / Configure Hermes without opening the CLI
   --session NAME    在已有会话中启用 Hermes / Use an existing VM for Hermes
   --gpu GPU         T4, L4, A100, G4, H100   创建或复用 / Open or reuse
-  --high-mem        A100 高内存 / High memory
+  --high-mem        申请高 RAM 规格，显存以实际分配为准 / Request high system RAM
   --model TAG       Ollama 模型，普通安装可用逗号分隔 / Ollama tag, one for Hermes
   --all             安装显存允许的全部聊天模型 / Install all fitting chat models
   --lang zh|en      选择语言 / Language
@@ -177,9 +177,25 @@ if [[ "$VRAM" == 0 ]]; then
     fi
     exit 1
 fi
-if [[ "$GPU" == "A100" && "$HIGH_MEM" == 1 ]]; then
-    VRAM=80
+if [[ "$HIGH_MEM" == 1 && ( "$GPU_SET" == 0 || ( "$GPU" != A100 && "$GPU" != T4 ) ) ]]; then
+    err "$(localize '请用 --gpu A100 或 --gpu T4 搭配 --high-mem。已有会话无法更改规格。' \
+                    'Use --high-mem with --gpu A100 or --gpu T4. An existing VM cannot be resized.')"
+    exit 2
 fi
+
+gpu_label() {
+    if [[ "$GPU" == A100 || "$GPU" == T4 ]]; then
+        if [[ "$HIGH_MEM" == 1 ]]; then
+            localize "$GPU 高内存 (High-RAM)" "$GPU High-RAM"
+        elif [[ "$HIGH_MEM" == 0 ]]; then
+            localize "$GPU 标准版 (Standard)" "$GPU Standard"
+        else
+            localize "$GPU 内存规格未知" "$GPU unknown RAM configuration"
+        fi
+    else
+        printf '%s' "$GPU"
+    fi
+}
 
 show_runtime_status() {
     load_session_lines
@@ -250,13 +266,15 @@ choose_gpu() {
     local sel unit description
     HIGH_MEM=0
     unit=$(localize '单元/小时' 'units/hour')
-    description=$(localize '空闲也会扣费。费用为估算值，以 colab usage 为准。' \
-                           'Idle time is billed. Check colab usage for live rates.')
+    description=$(localize '高内存指系统 RAM，A100 的 40/80 GB 显存以实测为准。' \
+                           'High-RAM means system RAM. Check A100 VRAM on the VM.')
+    description+=$'\n'"$(localize '空闲也计费。费用为估算值，以 colab usage 为准。' \
+                                   'Idle time is billed. Check colab usage for live rates.')"
     sel=$(wizard_choose "$(localize '选择 GPU' 'Choose a GPU')" "$description" \
         "T4       16 GB     1.32 $unit" \
         "L4       24 GB     2.73 $unit" \
-        "A100     40 GB     9.59 $unit" \
-        "A100     80 GB    13.10 $unit" \
+        "A100     $(localize '标准版  ' 'Standard')  9.59 $unit" \
+        "A100     $(localize '高内存  ' 'High-RAM') 13.10 $unit" \
         "G4       96 GB    12.35 $unit" \
         "H100     80 GB    ≈  18 $unit")
     case "$sel" in
@@ -269,7 +287,6 @@ choose_gpu() {
         *) exit 0 ;;
     esac
     VRAM=$(gpu_vram "$GPU")
-    if [[ "$HIGH_MEM" == 1 ]]; then VRAM=80; fi
 }
 
 ensure_key() {
@@ -352,13 +369,11 @@ apply_session_line() {
     shape=$(printf '%s' "$shape" | awk '{$1=$1; print}')
     GPU=$(printf '%s' "$hw" | tr '[:lower:]' '[:upper:]')
     VRAM=$(gpu_vram "$GPU")
-    HIGH_MEM=0
-    if [[ "$shape" == *High-RAM* ]]; then
-        HIGH_MEM=1
-        if [[ "$GPU" == "A100" ]]; then
-            VRAM=80
-        fi
-    fi
+    case "$shape" in
+        High-RAM) HIGH_MEM=1 ;;
+        Standard) HIGH_MEM=0 ;;
+        *) HIGH_MEM=unknown ;;
+    esac
     if [[ "$VRAM" == 0 ]]; then
         VRAM=16
     fi
@@ -804,7 +819,7 @@ if [[ "$HERMES" == 0 && -t 0 && "$LANG_SET" == 0 ]]; then
     prepare_colab
     choose_lang
 fi
-if [[ "$HERMES" == 0 && -t 0 && -z "$MODEL_ARG" && "$INSTALL_ALL" == 0 ]]; then
+if [[ "$HERMES" == 0 && "$GPU_SET" == 0 && -t 0 && -z "$MODEL_ARG" && "$INSTALL_ALL" == 0 ]]; then
     prepare_colab
     if choose_existing_or_new; then
         CONNECT=1
@@ -812,12 +827,12 @@ if [[ "$HERMES" == 0 && -t 0 && -z "$MODEL_ARG" && "$INSTALL_ALL" == 0 ]]; then
 fi
 
 show_connect_panel() {
-    python3 - "$UI_LANG" "$GPU" "$VRAM" "$SESSION" <<'PY'
+    python3 - "$UI_LANG" "$(gpu_label)" "$SESSION" <<'PY'
 import sys
-lang, gpu, vram, session = sys.argv[1:5]
+lang, gpu, session = sys.argv[1:4]
 if lang == "en":
     rows = [
-        ("title", f"  Connected    {gpu}  {vram}GB    session {session}"),
+        ("title", f"  Connected    {gpu}    session {session}"),
         ("rule", ""),
         ("head", "  Chat"),
         ("text", "  Entering this VM now."),
@@ -831,7 +846,7 @@ if lang == "en":
     ]
 else:
     rows = [
-        ("title", f"  已连接    {gpu}  {vram}GB    会话 {session}"),
+        ("title", f"  已连接    {gpu}    会话 {session}"),
         ("rule", ""),
         ("head", "  聊天"),
         ("text", "  马上进入这台机器。直接输入"),
@@ -911,7 +926,7 @@ colab_python() {
     printf '%s\n' python3
 }
 
-# 大卡走公开接口。网页那条排队接口命令行登不进去；旧的 colab new 对大卡大约 30 秒就 503。
+# 优先使用 Colab 公开接口，缺少 alloc.py 时沿用官方 CLI。
 colab_allocate() {
     local py alloc_args cli
     py=$(colab_python)
@@ -937,7 +952,7 @@ try_allocate_once() {
     colab_allocate >"$ALLOCATE_LOG" 2>&1 &
     pid=$!
     start=$SECONDS
-    label=$(localize "向 Google 申请 ${GPU}" "Requesting ${GPU} from Google")
+    label=$(localize "向 Google 申请 ${GPU_LABEL}" "Requesting ${GPU_LABEL} from Google")
     while kill -0 "$pid" 2>/dev/null; do
         elapsed=$((SECONDS - start))
         if [[ -t 1 ]]; then
@@ -959,15 +974,24 @@ try_allocate_once() {
 }
 
 session_is_up() {
-    local i
-    load_session_lines
-    if [[ ${#SESS_NAMES[@]} -eq 0 ]]; then
-        return 1
+    local i requested_gpu="$GPU" requested_high="$HIGH_MEM"
+    if ! load_session_lines; then
+        err "$(localize '无法核对现有会话，已暂停申请。请检查 colab sessions' \
+                        'Could not verify running sessions. Check colab sessions before retrying')"
+        exit 1
     fi
-    for i in "${SESS_NAMES[@]}"; do
-        if [[ "$i" == "$SESSION" ]]; then
-            return 0
+    for i in "${!SESS_NAMES[@]}"; do
+        [[ "${SESS_NAMES[$i]}" == "$SESSION" ]] || continue
+        # 两种 A100 共用 a100。首次复用、重试和新开机都要核对 Google 返回的规格。
+        apply_session_line "${SESS_LINES[$i]}"
+        if [[ "$GPU" != "$requested_gpu" || ( ( "$GPU" == A100 || "$GPU" == T4 ) && "$HIGH_MEM" != "$requested_high" ) ]]; then
+            err "$(localize "会话 ${SESSION} 为 $(gpu_label)，与请求的 ${GPU_LABEL} 不符。" \
+                            "Session ${SESSION} is $(gpu_label), requested ${GPU_LABEL}.")"
+            err "$(localize "已保留正在计费的会话。用 --session ${SESSION} 连接原机器。换规格前请先备份并手动停止旧会话。" \
+                            "The VM is still running and billed. Use --session ${SESSION} to connect, or back it up and stop it before changing shape.")"
+            exit 1
         fi
+        return 0
     done
     return 1
 }
@@ -978,23 +1002,23 @@ allocation_retryable() {
     if allocation_blocked "$log"; then
         return 1
     fi
-    grep -Eiq 'HTTP 50[234]|capacity|temporarily unavailable|timed out|NO_RUNTIMES' "$log"
+    [[ "$ALLOCATE_STATUS" == 3 ]] || grep -Eiq 'HTTP 50[234]|capacity|temporarily unavailable|timed out|NO_RUNTIMES' "$log"
 }
 
 allocation_blocked() {
     local log="$1"
-    grep -Eiq 'Too many active sessions|precondition failed|Allocation refused' "$log"
+    grep -Eiq 'TOO_MANY_ACTIVE_RUNTIMES|^\[colab\] Too many active sessions' "$log"
 }
 
 # 旧机器占着名额时，关掉后再申请。关掉了返回 0。
 offer_stop_then_retry() {
     local choice id
-    load_session_lines
+    load_session_lines || return 1
     echo
     if [[ "$UI_LANG" == "en" ]]; then
-        warn "Google refused a new ${GPU} because other VMs are already running. This is not a capacity problem."
+        warn "Google reported an active session limit while requesting ${GPU_LABEL}."
     else
-        warn "不是容量不足。已经有别的机器开着，Google 拒绝再开一台 ${GPU}。"
+        warn "申请 ${GPU_LABEL} 时，Google 提示运行中的会话数量已达上限。"
     fi
     if [[ ${#SESS_NAMES[@]} -eq 0 ]]; then
         if [[ "$UI_LANG" == "en" ]]; then
@@ -1010,17 +1034,15 @@ offer_stop_then_retry() {
         echo "      ${SESS_LINES[$i]}"
     done
     if [[ "$UI_LANG" == "en" ]]; then
-        echo "  1) Stop these VMs, then request ${GPU} again"
+        echo "  1) Stop ALL listed VMs and erase their disks, then request ${GPU_LABEL} again"
         echo "  0) Quit"
-        choice=$(ask "Choose" "1")
+        choice=$(ask "Choose" "0")
     else
-        echo "  1) 关掉这些机器，然后重新申请 ${GPU}"
+        echo "  1) 停止以上全部机器并清空磁盘，然后重新申请 ${GPU_LABEL}"
         echo "  0) 退出"
-        choice=$(ask "选择" "1")
+        choice=$(ask "选择" "0")
     fi
-    if [[ "$choice" == "0" || "$choice" == "q" || "$choice" == "Q" ]]; then
-        return 1
-    fi
+    [[ "$choice" == 1 ]] || return 1
     for id in "${SESS_NAMES[@]}"; do
         "$COLAB_BIN" stop -s "$id" || true
     done
@@ -1030,9 +1052,9 @@ offer_stop_then_retry() {
 wait_before_retry() {
     local left="$1" label
     if [[ "$UI_LANG" == "en" ]]; then
-        label="Next try for ${GPU} in"
+        label="Next try for ${GPU_LABEL} in"
     else
-        label="循环开机，下次申请 ${GPU} 还要"
+        label="循环开机，下次申请 ${GPU_LABEL} 还要"
     fi
     while (( left > 0 )); do
         if [[ "$UI_LANG" == "en" ]]; then
@@ -1048,33 +1070,36 @@ wait_before_retry() {
     printf '\r\033[K'
 }
 
-# 问继续开机还是循环开机。结果写到 ALLOCATE_CHOICE：once、loop、quit。
+# 只有用户主动选择换卡时才改变 GPU 或内存规格。
 choose_allocate_retry() {
     local choice log="$1"
     while true; do
         echo
         if [[ "$UI_LANG" == "en" ]]; then
-            warn "The command-line interface still cannot get ${GPU}. The website uses a different queue."
+            warn "Could not allocate ${GPU_LABEL} this time."
             if grep -q 'Terms of Service' "$log"; then
                 warn "If this account is new, open https://colab.research.google.com/ and accept the Terms of Service, then continue."
             fi
             echo "  1) Start again now"
             echo "  2) Keep starting until one is free (every ${ALLOCATE_RETRY_SECONDS}s, Ctrl+C to stop)"
+            echo "  3) Choose a different GPU or RAM configuration"
             echo "  0) Quit"
             choice=$(ask "Choose" "1")
         else
-            warn "命令行这条接口申请不到 ${GPU}。网页那条排队接口，脚本登不进去。"
+            warn "本次未能分配 ${GPU_LABEL}。"
             if grep -q 'Terms of Service' "$log"; then
                 warn "如果是第一次用这个账号，先用浏览器打开 https://colab.research.google.com/ 同意服务条款，然后再继续。"
             fi
             echo "  1) 继续开机（马上再试一次）"
             echo "  2) 循环开机（每 ${ALLOCATE_RETRY_SECONDS} 秒自动再试，直到申请到，Ctrl+C 停止）"
+            echo "  3) 重新选择 GPU 或内存规格"
             echo "  0) 退出"
             choice=$(ask "选择" "1")
         fi
         case "$choice" in
             1|y|Y|yes|YES) ALLOCATE_CHOICE=once; return 0 ;;
             2|l|L|loop) ALLOCATE_CHOICE=loop; return 0 ;;
+            3) ALLOCATE_CHOICE=choose; return 0 ;;
             0|q|Q|n|N|quit|exit) ALLOCATE_CHOICE=quit; return 0 ;;
             *)
                 if [[ "$UI_LANG" == "en" ]]; then
@@ -1102,13 +1127,18 @@ allocate_new_session() {
         fi
         if (( attempt > 1 )); then
             if [[ "$UI_LANG" == "en" ]]; then
-                info "Attempt ${attempt}: asking Google for ${GPU}"
+                info "Attempt ${attempt}: asking Google for ${GPU_LABEL}"
             else
-                info "第 ${attempt} 次申请 ${GPU}"
+                info "第 ${attempt} 次申请 ${GPU_LABEL}"
             fi
         fi
         if try_allocate_once; then
             rm -f "$ALLOCATE_LOG"
+            if ! session_is_up; then
+                err "$(localize "Google 已返回成功，但暂时无法核对 ${GPU_LABEL} 会话。请先用 colab sessions 检查。" \
+                                "Google reported success, but the ${GPU_LABEL} session is unconfirmed. Check colab sessions.")"
+                exit 1
+            fi
             return 0
         fi
         if session_is_up; then
@@ -1123,6 +1153,7 @@ allocate_new_session() {
         printf '\n'
         status=$ALLOCATE_STATUS
         if allocation_blocked "$ALLOCATE_LOG"; then
+            cat "$ALLOCATE_LOG" >&2
             if [[ -t 0 ]] && offer_stop_then_retry; then
                 rm -f "$ALLOCATE_LOG"
                 attempt=$((attempt + 1))
@@ -1133,9 +1164,9 @@ allocate_new_session() {
         fi
         if [[ "$loop" == 1 && "$attempt" -gt 1 ]] && allocation_retryable "$ALLOCATE_LOG"; then
             if [[ "$UI_LANG" == "en" ]]; then
-                warn "Still cannot get ${GPU} on the command-line interface."
+                warn "Still cannot get ${GPU_LABEL} on the command-line interface."
             else
-                warn "命令行接口还是申请不到 ${GPU}。"
+                warn "命令行接口还是申请不到 ${GPU_LABEL}。"
             fi
             rm -f "$ALLOCATE_LOG"
             wait_before_retry "$ALLOCATE_RETRY_SECONDS"
@@ -1156,6 +1187,12 @@ allocate_new_session() {
         rm -f "$ALLOCATE_LOG"
         case "$ALLOCATE_CHOICE" in
             quit) exit "$status" ;;
+            choose)
+                choose_gpu
+                SESSION=$(session_name_for "$GPU")
+                GPU_LABEL=$(gpu_label)
+                loop=0
+                ;;
             loop)
                 loop=1
                 wait_before_retry "$ALLOCATE_RETRY_SECONDS"
@@ -1167,8 +1204,9 @@ allocate_new_session() {
 }
 
 SESSION=$(session_name_for "$GPU")
+GPU_LABEL=$(gpu_label)
 if [[ "$UI_LANG" == "en" ]]; then
-    info "GPU ${GPU} (${VRAM}GB), session ${SESSION}"
+    info "GPU ${GPU_LABEL}, session ${SESSION}"
     if [[ -n "$MODEL_ARG" ]]; then
         info "Models: ${MODEL_ARG}"
     elif [[ "$HERMES" == 1 ]]; then
@@ -1179,7 +1217,7 @@ if [[ "$UI_LANG" == "en" ]]; then
         info "After it starts, choose a model. Enter uses the default for the actual GPU."
     fi
 else
-    info "显卡 ${GPU}（${VRAM}GB），会话 ${SESSION}"
+    info "显卡 ${GPU_LABEL}，会话 ${SESSION}"
     if [[ -n "$MODEL_ARG" ]]; then
         info "模型: ${MODEL_ARG}"
     elif [[ "$HERMES" == 1 ]]; then
@@ -1193,31 +1231,21 @@ fi
 
 prepare_colab
 
-sessions=$("$COLAB_BIN" sessions)
-if grep -q "^\[${SESSION}\]" <<<"$sessions"; then
-    if [[ "$UI_LANG" == "en" ]]; then
-        ok "Reusing the existing session"
-    else
-        ok "复用已有会话"
-    fi
-    printf '%s\n' "$sessions" | grep "^\[${SESSION}\]" || true
+if session_is_up; then
+    ok "$(localize "复用已有会话 ${SESSION}" "Reusing session ${SESSION}")"
 else
-    if [[ "$UI_LANG" == "en" ]]; then
-        info "Creating a ${GPU} session"
-    else
-        info "新建 ${GPU} 会话"
-    fi
+    info "$(localize "新建 ${GPU_LABEL} 会话" "Creating a ${GPU_LABEL} session")"
     allocate_new_session
 fi
 
 echo
 if [[ "$UI_LANG" == "en" ]]; then
     echo -e "${BOLD}${BRIGHT_GREEN}============================================${NC}"
-    echo -e "${BOLD}${BRIGHT_GREEN}  ★  OPENED    ${GPU}  ${VRAM}GB  session ${SESSION}${NC}"
+    echo -e "${BOLD}${BRIGHT_GREEN}  ★  OPENED    ${GPU_LABEL}  session ${SESSION}${NC}"
     echo -e "${BOLD}${BRIGHT_GREEN}============================================${NC}"
 else
     echo -e "${BOLD}${BRIGHT_GREEN}============================================${NC}"
-    echo -e "${BOLD}${BRIGHT_GREEN}  ★  开通成功    ${GPU}  ${VRAM}GB  会话 ${SESSION}${NC}"
+    echo -e "${BOLD}${BRIGHT_GREEN}  ★  开通成功    ${GPU_LABEL}  会话 ${SESSION}${NC}"
     echo -e "${BOLD}${BRIGHT_GREEN}============================================${NC}"
 fi
 echo

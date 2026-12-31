@@ -5,6 +5,7 @@ cd "$(dirname "$0")"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 real_python=$(command -v python3)
+export REAL_PYTHON="$real_python"
 export HOME="$tmp/home" COLAB="$tmp/colab" TMPDIR="$tmp" NO_COLOR=1
 export PATH="$tmp:$PATH"
 mkdir -p "$HOME/.ssh"
@@ -21,7 +22,15 @@ echo "$1" >>"$TMPDIR/actions"
 case "$1" in
     version) echo mock ;;
     whoami) echo 'Email: test@example.org' ;;
-    sessions) cat "$TMPDIR/sessions" ;;
+    sessions)
+        [[ "${FAIL_SESSIONS:-}" != 1 ]] || exit 39
+        cat "$TMPDIR/sessions"
+        ;;
+    exec)
+        [[ "$2 $3 $4 $5" == "-s a100 --timeout 15" ]] || exit 43
+        grep -q -- '--query-gpu=memory.total' || exit 44
+        echo "COLAB_VRAM_MIB=${MOCK_VRAM:-unknown}"
+        ;;
     ls)
         [[ "$2" == -s && "$3" == a100 && "$4" == /content/drive ]] || exit 42
         [[ "${MOUNTED:-}" == 1 ]] || exit 1
@@ -49,10 +58,23 @@ esac
 EOF
 cat > "$tmp/python3" <<'EOF'
 #!/bin/bash
+if [[ "${1##*/}" == menu.py ]]; then exec "$REAL_PYTHON" "$@"; fi
 if [[ "${1##*/}" == alloc.py ]]; then
     [[ "$2 $3 $4 $5 $6" == "new --gpu A100 --session a100" ]] || exit 38
     echo allocated >> "$TMPDIR/actions"
-    echo '[a100] local | Hardware: A100 | Shape: Standard | Variant: GPU' >"$TMPDIR/sessions"
+    shape=Standard
+    if [[ "${*:7}" == *--high-mem* ]]; then shape=High-RAM; fi
+    echo "$shape" >>"$TMPDIR/attempts"
+    if [[ "$shape" == High-RAM && ( "${FAIL_HIGH:-}" == 1 || -e "$TMPDIR/fail_once" ) ]]; then
+        rm -f "$TMPDIR/fail_once"
+        echo '[colab] A100 High-RAM (NO_RUNTIMES)'
+        exit 3
+    fi
+    if [[ -n "${REFUSAL:-}" ]]; then
+        echo "[colab] Allocation failed for A100: $REFUSAL"
+        exit 1
+    fi
+    echo "[a100] local | Hardware: A100 | Shape: ${FORCE_SHAPE:-$shape} | Variant: GPU" >"$TMPDIR/sessions"
     exit 0
 fi
 [[ "$1" == -u && "${2##*/}" == hermes_colab.py ]] || exit 37
@@ -61,6 +83,12 @@ printf '%s\n' "$*" > "$TMPDIR/received"
 exit "${AGENT_STATUS:-0}"
 EOF
 chmod +x "$COLAB" "$tmp/interpreter" "$tmp/python3"
+# 加快模拟的开机轮询和重试倒计时。
+cat > "$tmp/sleep" <<'EOF'
+#!/bin/bash
+exec /bin/sleep 0.02
+EOF
+chmod +x "$tmp/sleep"
 check_status() {
     local expected="$1" status=0
     shift
@@ -76,6 +104,8 @@ check_status 2 --hermes --model
 check_status 2 --hermes --gpu L100
 check_status 2 --hermes --model 'bad;echo'
 check_status 2 --gpu A100 --session foo --hermes
+check_status 2 --session a100 --high-mem
+check_status 2 --gpu L4 --high-mem
 check_status 2 --telegram --no-launch
 check_status 2 --drive --drive-backup
 check_status 2 --drive-restore --gpu A100
@@ -130,6 +160,84 @@ if grep -Eq '^(allocated|download|new|stop)$' "$tmp/actions"; then exit 1; fi
 check_status 0 --gpu A100 --hermes --model qwen3.5:35b
 grep -qx 'allocated' "$tmp/actions"
 grep -qx -- '--lang zh --model qwen3.5:35b' "$tmp/received"
+
+# 两种 A100 都叫 a100，复用和开机后都要核对规格。
+: >"$tmp/actions"
+check_status 1 --gpu A100 --high-mem --drive
+grep -q 'Standard.*High-RAM' "$tmp/log"
+grep -q -- '--session a100' "$tmp/log"
+: >"$tmp/sessions"
+FAIL_SESSIONS=1 check_status 1 --gpu A100 --high-mem --drive
+if grep -Eq '^(allocated|upload|ssh|stop)$' "$tmp/actions"; then exit 1; fi
+FORCE_SHAPE=Standard check_status 1 --gpu A100 --high-mem --drive
+grep -q 'Standard.*High-RAM' "$tmp/log"
+if grep -Eq '^(upload|ssh|stop)$' "$tmp/actions"; then exit 1; fi
+: >"$tmp/sessions"
+FAIL_HIGH=1 check_status 3 --gpu A100 --high-mem --drive
+grep -q 'NO_RUNTIMES' "$tmp/log"
+[[ ! -s "$tmp/sessions" ]]
+check_status 0 --gpu A100 --high-mem --drive
+check_status 0 --gpu A100 --high-mem --drive
+check_status 1 --gpu A100 --hermes
+grep -q 'High-RAM.*Standard' "$tmp/log"
+check_status 0 --session a100 --drive
+[[ $(cat "$tmp/attempts") == $'Standard\nHigh-RAM\nHigh-RAM\nHigh-RAM' ]]
+
+# 用真实菜单在伪终端选择 3 重选、3 标准版，再核对 Hermes 参数。达到上限时默认退出。
+"$real_python" - <<'PY'
+import os, pty, subprocess
+from pathlib import Path
+root = Path(os.environ["TMPDIR"])
+
+def run(keys, **settings):
+    master, slave = pty.openpty()
+    try:
+        os.write(master, keys)
+        return subprocess.run(
+            ["bash", "setup.sh", "--gpu", "A100", "--high-mem", "--drive", "--profile", "coder"],
+            stdin=slave, capture_output=True, text=True,
+            env={**os.environ, "MOUNTED": "1", **settings}, timeout=20,
+        )
+    finally:
+        os.close(slave)
+        os.close(master)
+
+(root / "sessions").write_text("")
+(root / "attempts").write_text("")
+result = run(b"3\n3\n", FAIL_HIGH="1")
+assert result.returncode == 0, (result.stdout, result.stderr)
+assert (root / "attempts").read_text().splitlines() == ["High-RAM", "Standard"]
+assert (root / "received").read_text().strip() == "--lang zh --profile coder --drive"
+for key in (b"1\n", b"2\n"):
+    (root / "sessions").write_text("")
+    (root / "attempts").write_text("")
+    (root / "fail_once").touch()
+    result = run(key)
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert (root / "attempts").read_text().splitlines() == ["High-RAM", "High-RAM"]
+    assert ("下次申请" in result.stdout) == (key == b"2\n")
+(root / "sessions").write_text("[l4] local | Hardware: L4 | Shape: Standard | Variant: GPU\n")
+for reason in ("TOO_MANY_ACTIVE_RUNTIMES", "precondition failed"):
+    result = run(b"\n", REFUSAL=reason)
+    assert result.returncode == 1, (result.stdout, result.stderr)
+    assert ("停止以上全部机器" in result.stdout) == (reason == "TOO_MANY_ACTIVE_RUNTIMES")
+assert "stop" not in (root / "actions").read_text().splitlines()
+PY
+
+# 普通模型按实测显存筛选。模拟上传失败，让测试停在选完模型这一步。
+echo '[a100] local | Hardware: A100 | Shape: High-RAM | Variant: GPU' >"$tmp/sessions"
+for mem in 40960 81920 unknown; do
+    status=0
+    MOCK_VRAM="$mem" FAIL_UPLOAD=1 bash init.sh --session a100 --all </dev/null >"$tmp/log" 2>&1 || status=$?
+    [[ "$status" == 1 ]]
+    grep -q 'qwen3:32b' "$tmp/log"
+    if [[ "$mem" == 81920 ]]; then
+        grep -q 'llama3.1:70b' "$tmp/log"
+    elif grep -q 'llama3.1:70b' "$tmp/log"; then
+        exit 1
+    fi
+done
+grep -q '无法读取 A100' "$tmp/log"
 
 # 不允许 GPU 传回的模型标签在本机执行。
 source ./lib.sh

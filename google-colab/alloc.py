@@ -1,15 +1,13 @@
 #!/usr/bin/env python3
 # 用 Colab 公开接口申请显卡。
-# 网页上的「连接」走 colab.clients6.google.com 的 CreateAssignment，能多等一会儿。
-# 命令行的 OAuth 客户端调不了那条接口。这里能用的是 colaboratory.googleapis.com，
-# 它经常在大约 30 秒后以 NO_RUNTIMES 结束。旧的 /tun/m/assign 对大卡同样大约 30 秒返回 HTTP 503。
+# operations.wait 只等待当前操作。已经以 NO_RUNTIMES 结束的申请需要重新提交。
 import argparse
 import os
 import subprocess
 import sys
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime
 
 API = "https://colaboratory.googleapis.com/v1beta/"
 CONFIG_PROJECT = os.path.expanduser("~/.config/google-colab/cloud-project")
@@ -19,16 +17,17 @@ def say(text):
     print(text, flush=True)
 
 
-def early_stop_line(gpu, lang, detail):
+def early_stop_line(gpu, lang, detail, high_mem=False):
+    if gpu in ("A100", "T4"):
+        gpu += " High-RAM" if high_mem else " Standard"
     if lang == "en":
         return (
-            f"[colab] The command-line request for {gpu} was cut off ({detail}). "
-            "The website waits on another interface this login cannot call, "
-            "so a machine can still open there."
+            f"[colab] Google could not allocate {gpu} in time ({detail}). "
+            "Retry later or choose another GPU or RAM configuration."
         )
     return (
-        f"[colab] 申请 {gpu} 时，命令行接口被 Google 提前中断（{detail}）。"
-        "网页排队用的是另一条接口，这个登录身份进不去，所以网页能开出来时，这里仍会申请不到。"
+        f"[colab] Google 未能及时分配 {gpu}（{detail}）。"
+        "可以稍后重试，或改选其他 GPU 或内存规格。"
     )
 
 
@@ -218,7 +217,7 @@ def explain_setup(project, lang):
         say("[colab] T4 is the only GPU the old allocation interface can open.")
         say("[colab] L4, A100, G4 and H100 use the Colab public API, which needs a Google Cloud project.")
         if project:
-            say(f"[colab] Enable it once, then run this again:")
+            say("[colab] Enable it once, then run this again:")
             say(f"  gcloud services enable colaboratory.googleapis.com --project {project}")
             say(f"  https://console.developers.google.com/apis/api/colaboratory.googleapis.com/overview?project={project}")
         else:
@@ -245,50 +244,36 @@ def create(gpu, session_name, high_mem, project, lang):
 
     session = state.client.session
     runtime_id = "gc-" + uuid.uuid4().hex[:12]
+    requested_shape = shape_for(gpu, high_mem)
+
+    def submit():
+        return call(
+            session,
+            project,
+            "POST",
+            "runtimes",
+            params={"runtimeId": runtime_id, "requestId": str(uuid.uuid4())},
+            json={"runtimeSpec": {"variant": "VARIANT_GPU", "accelerator": gpu, "shape": requested_shape}},
+            timeout=60,
+        )
+
     say(f"[colab] Creating session '{session_name}'...")
+    operation = None
     try:
         try:
-            operation = call(
-                session,
-                project,
-                "POST",
-                "runtimes",
-                params={"runtimeId": runtime_id, "requestId": str(uuid.uuid4())},
-                json={
-                    "runtimeSpec": {
-                        "variant": "VARIANT_GPU",
-                        "accelerator": gpu,
-                        "shape": shape_for(gpu, high_mem),
-                    }
-                },
-                timeout=60,
-            )
+            operation = submit()
         except ApiError as exc:
-            disabled = exc.reason in ("SERVICE_DISABLED", "SERVICE_NOT_ENABLED") or "has not been used" in str(exc) or "Enable it by visiting" in str(exc)
+            disabled = (
+                exc.reason in ("SERVICE_DISABLED", "SERVICE_NOT_ENABLED")
+                or "has not been used" in str(exc)
+                or "Enable it by visiting" in str(exc)
+            )
             if exc.status == 403 and disabled:
-                if enable_api(project):
-                    time.sleep(3)
-                    operation = call(
-                        session,
-                        project,
-                        "POST",
-                        "runtimes",
-                        params={"runtimeId": runtime_id, "requestId": str(uuid.uuid4())},
-                        json={
-                            "runtimeSpec": {
-                                "variant": "VARIANT_GPU",
-                                "accelerator": gpu,
-                                "shape": shape_for(gpu, high_mem),
-                            }
-                        },
-                        timeout=60,
-                    )
-                else:
+                if not enable_api(project):
                     explain_setup(project, lang)
                     return 2
-            elif exc.status == 403:
-                explain_setup(project, lang)
-                return 2
+                time.sleep(3)
+                operation = submit()
             else:
                 raise
         save_project(project)
@@ -296,32 +281,34 @@ def create(gpu, session_name, high_mem, project, lang):
         if "error" in operation:
             reasons, message = operation_reasons(operation)
             delete_runtime(session, project, runtime_id)
-            if "NO_RUNTIMES" in reasons or "resource_exhausted" in message:
-                say(early_stop_line(gpu, lang, "NO_RUNTIMES"))
-                return 3
-            if "TOO_MANY" in " ".join(reasons) or "precondition" in message.lower():
-                say(
-                    f"[colab] Allocation refused (precondition failed) while allocating {gpu}. "
-                    "Too many active sessions, or a temporary limit."
-                )
+            if "TOO_MANY_ACTIVE_RUNTIMES" in reasons:
+                say(f"[colab] TOO_MANY_ACTIVE_RUNTIMES: too many active sessions for {gpu}.")
                 return 1
-            say(f"[colab] Allocation failed for {gpu}: {', '.join(reasons) or message[:300]}")
+            if "NO_RUNTIMES" in reasons or "TIMEOUT" in reasons or (
+                not reasons and "context deadline exceeded" in message.lower()
+            ):
+                reason = "NO_RUNTIMES" if "NO_RUNTIMES" in reasons else "TIMEOUT"
+                say(early_stop_line(gpu, lang, reason, high_mem))
+                return 3
+            say(f"[colab] Allocation failed for {gpu}: {', '.join(reasons)} {message[:300]}")
             return 1
         runtime = call(session, project, "GET", f"runtimes/{runtime_id}", timeout=30)
         connection = runtime.get("connectionInfo") or runtime.get("connection_info") or {}
-        register_session(session_name, gpu, high_mem, connection)
-        got = ((runtime.get("runtimeSpec") or {}).get("accelerator")) or gpu
-        if got != gpu:
-            say(f"[colab] Session READY. Requested {gpu}, Google assigned {got}.")
-        else:
-            say(f"[colab] Session READY. {got}")
+        spec = runtime.get("runtimeSpec") or runtime.get("runtime_spec") or {}
+        got = spec.get("accelerator") or gpu
+        shape = spec.get("shape") or requested_shape
+        register_session(session_name, got, shape == "SHAPE_HIGHMEM", connection)
+        say(f"[colab] Session READY. {got} · {shape}")
         return 0
     except ApiError as exc:
-        delete_runtime(session, project, runtime_id)
+        # 如果创建请求已被明确拒绝，Google 没有创建可清理的机器。
+        if operation is not None or exc.status >= 500:
+            delete_runtime(session, project, runtime_id)
         if exc.status in (502, 503, 504) or exc.reason in ("NO_RUNTIMES", "TIMEOUT"):
-            say(early_stop_line(gpu, lang, f"HTTP {exc.status or 503}"))
+            detail = f"HTTP {exc.status} {exc.reason}".strip()
+            say(early_stop_line(gpu, lang, detail, high_mem))
             return 3
-        say(f"[colab] Allocation failed for {gpu}: {exc}")
+        say(f"[colab] Allocation failed for {gpu}: HTTP {exc.status} {exc.reason} {exc}")
         return 1
     except Exception as exc:
         delete_runtime(session, project, runtime_id)
