@@ -9,9 +9,11 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
 from pathlib import Path
 
 from menu import choose
@@ -39,6 +41,27 @@ def tr(zh, en):
 
 def info(text):
     print(f"  → {text}", flush=True)
+
+
+@contextmanager
+def waiting(label, interval=5):
+    """Ollama 的非流式请求没有中间结果。只计时，不重复发送请求。"""
+    info(label)
+    started = time.monotonic()
+    done = threading.Event()
+
+    def report():
+        while not done.wait(interval):
+            elapsed = int(time.monotonic() - started)
+            info(tr(f"{label} · 已等待 {elapsed} 秒", f"{label} · waiting {elapsed}s"))
+
+    worker = threading.Thread(target=report, daemon=True)
+    worker.start()
+    try:
+        yield
+    finally:
+        done.set()
+        worker.join()
 
 
 def pick(title, detail, names):
@@ -124,6 +147,12 @@ def api(path, body=None, timeout=15):
         detail = exc.read(400).decode(errors="replace")
         raise SetupError(f"Ollama {path} · HTTP {exc.code} {detail}") from exc
     except (OSError, ValueError) as exc:
+        if isinstance(getattr(exc, "reason", exc), TimeoutError):
+            hint = tr(
+                f"等待超过 {timeout} 秒，请检查 ollama ps 和 /var/log/ollama.log",
+                f"Timed out after {timeout}s. Check ollama ps and /var/log/ollama.log",
+            )
+            raise SetupError(f"Ollama {path} · {hint}") from exc
         raise SetupError(f"Ollama {path} · {exc}") from exc
     if not isinstance(data, dict) or data.get("error"):
         raise SetupError(f"Ollama {path} · {str(data)[:300]}")
@@ -218,6 +247,7 @@ def prepare_model(tag, installed, recommended):
     if tag not in installed:
         info(tr(f"下载 {tag}，保留已有模型", f"Downloading {tag}, keeping existing models"))
         subprocess.run(["ollama", "pull", tag], check=True)
+        info(tr(f"{tag} 下载完成，正在检查模型信息", f"Downloaded {tag}. Checking model metadata"))
         installed = installed_models()
     if tag not in installed:
         raise SetupError(tr(f"Ollama 未找到 {tag}", f"Ollama did not find {tag}"))
@@ -234,11 +264,12 @@ def prepare_model(tag, installed, recommended):
     digest = installed[tag].removeprefix("sha256:")[:12]
     alias = f"colab-hermes-{tag.rsplit('/', 1)[-1].replace(':', '-')}-64k:{digest}"
     if alias not in installed:
-        result = api(
-            "/api/create",
-            {"model": alias, "from": tag, "parameters": {"num_ctx": CONTEXT}, "stream": False},
-            timeout=300,
-        )
+        with waiting(tr(f"创建 {CONTEXT} 上下文的模型别名", f"Creating model alias with {CONTEXT} context")):
+            result = api(
+                "/api/create",
+                {"model": alias, "from": tag, "parameters": {"num_ctx": CONTEXT}, "stream": False},
+                timeout=300,
+            )
         if result.get("status") != "success":
             raise SetupError(tr("创建模型别名失败", "Could not create the model alias"))
     return alias
@@ -573,14 +604,18 @@ def main():
         env_values(Path("/tmp/google-colab-result.env")).get("BASE_MODEL"),
     ]
     tag = args.model or select_model(installed, preferred, recommended, args.choose, gpu)
+    info(tr(f"[2/4] 准备并验证 {tag}", f"[2/4] Preparing and testing {tag}"))
+    alias = prepare_model(tag, installed, recommended)
+    started = time.monotonic()
+    with waiting(tr("加载模型并测试工具调用，首次加载可能较慢", "Loading model and testing tool calls")):
+        probe_model(alias)
+    elapsed = time.monotonic() - started
     info(
         tr(
-            f"[2/4] 检查 {tag} 的工具调用和 {CONTEXT} 上下文",
-            f"[2/4] Testing tool calls and {CONTEXT} context with {tag}",
+            f"工具调用和 {CONTEXT} 上下文验证通过，加载和测试用时 {elapsed:.1f} 秒",
+            f"Tool calls and {CONTEXT} context verified. Load and test took {elapsed:.1f}s",
         )
     )
-    alias = prepare_model(tag, installed, recommended)
-    probe_model(alias)
     info(tr("[3/4] 安装或复用 Hermes Agent", "[3/4] Installing or reusing Hermes Agent"))
     install_hermes()
     info(tr("[4/4] 配置本机模型和工作目录", "[4/4] Configuring the local model and workspace"))

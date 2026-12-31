@@ -52,6 +52,8 @@ Hermes 默认可使用终端、文件和技能等[工具集](https://hermesagent
 - 脚本为所选模型创建 `colab-hermes-…-64k` 别名，共用权重。原来的 `chat`、`colab-code` 和 Ollama 全局上下文不变。切换模型时 Ollama 可能卸载上一个模型。安装期间会请求一次无副作用的测试工具，检查返回结构和 `/api/ps` 的实际上下文，不执行模型返回的命令。
 - 通过[官方安装脚本](https://hermesagent.com/docs/getting-started/installation)安装 Hermes。已有安装直接复用。首次修改所选智能体的 `config.yaml` 时备份为同目录下的 `config.yaml.pre-colab`。原有自定义终端后端保留。配置和记忆在会话被回收后会丢失。
 
+`ollama pull` 显示 `success` 表示模型已下载。创建别名、加载模型和验证工具调用时，脚本每 5 秒显示一次等待时间。若请求超时，在 GPU 终端用 `ollama ps` 和 `tail -n 40 /var/log/ollama.log` 查看状态。同一台机器上重试会复用已下载的权重。
+
 ### 可选的 Telegram 网关
 
 ```bash
@@ -156,6 +158,29 @@ bash google-colab/setup.sh --gpu A100 --high-mem --model llama3.1:70b
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/doubleDimple/shell-tools/master/google-colab/remote-init.sh)
 ```
+
+### 用自己的 Cloudflare 域名缩短命令
+
+假设域名已接入 Cloudflare，且 `go.example.com` 尚未使用。把下面的 `example.com` 换成自己的域名。
+
+1. 在 DNS 里添加一条 [A 记录](https://developers.cloudflare.com/fundamentals/manage-domains/redirect-domain/)，名称填 `go`，地址填 `192.0.2.1`，开启代理（橙云）。这是专用于跳转的占位地址。
+2. 在 **Rules → Overview → Create rule → Redirect Rule** 中选择[自定义筛选表达式](https://developers.cloudflare.com/rules/url-forwarding/single-redirects/create-dashboard/)，填写 `(http.host eq "go.example.com" and http.request.uri.path eq "/")`。
+3. 选择静态跳转（Static），状态码选 `302`，关闭保留查询字符串，目标设为下面的地址并部署。
+
+```text
+https://raw.githubusercontent.com/doubleDimple/shell-tools/master/google-colab/setup.sh
+```
+
+```bash
+# 先确认最终地址是上面的 GitHub 文件，状态码为 200
+curl -fsSL -o /dev/null -w '%{http_code} %{url_effective}\n' https://go.example.com
+
+# 打开控制台，或直接启动 Hermes
+bash <(curl -fsSL https://go.example.com)
+bash <(curl -fsSL https://go.example.com) --hermes
+```
+
+短域名只跳转安装入口。脚本及配套文件仍从 GitHub 的 `master` 分支下载，不需要在 Colab 上开放端口。
 
 ## 改本地项目
 

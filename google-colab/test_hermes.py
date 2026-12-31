@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -14,6 +15,34 @@ from unittest.mock import patch
 import yaml
 
 import hermes_colab as agent
+
+
+class ProgressTests(unittest.TestCase):
+    def test_slow_request_reports_elapsed_time_and_stops_on_failure(self):
+        tick = threading.Event()
+        workers = []
+
+        def record(line):
+            if "已等待" in line:
+                workers.append(threading.current_thread())
+                tick.set()
+
+        with (
+            patch.object(agent, "info", side_effect=record) as output,
+            self.assertRaises(agent.SetupError),
+            agent.waiting("加载模型", interval=0.01),
+        ):
+            self.assertTrue(tick.wait(timeout=2))
+            raise agent.SetupError("failed")
+        self.assertEqual(output.call_args_list[0].args, ("加载模型",))
+        self.assertFalse(workers[0].is_alive())
+
+    def test_timeout_includes_diagnostics(self):
+        with patch.object(agent.urllib.request, "build_opener") as opener:
+            for error in (TimeoutError(), agent.urllib.error.URLError(TimeoutError())):
+                opener.return_value.open.side_effect = error
+                with self.assertRaisesRegex(agent.SetupError, "300.*ollama ps.*ollama.log"):
+                    agent.api("/api/create", timeout=300)
 
 
 class AgentTests(unittest.TestCase):
@@ -210,12 +239,17 @@ class AgentTests(unittest.TestCase):
             patch.object(sys, "platform", "linux"),
             patch.object(agent, "gpu_info", return_value=("A100", 40536)),
             patch.object(sys, "argv", ["hermes.sh", "--no-launch"]),
+            contextlib.redirect_stdout(io.StringIO()) as output,
         ):
             agent.main()
             self.assertEqual(
                 [item.args[0][0] for item in runner.call_args_list], ["ollama", "curl", "bash", "hermes"]
             )
             self.assertEqual(self.created[0]["from"], "qwen3.5:35b")
+        self.assertRegex(
+            output.getvalue(),
+            r"(?s)下载完成.*创建 64000.*加载模型并测试工具调用.*验证通过.*用时.*\[3/4\]",
+        )
 
 
 if __name__ == "__main__":
