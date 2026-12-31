@@ -698,7 +698,9 @@ if [[ "$UI_LANG" == "en" ]]; then
     echo "  For another editor, run colab-code --tunnel and point it at http://127.0.0.1:11434/v1"
     echo "     Model name: ${CODE_MODEL}. Leave that window open."
     echo
-    echo "The VM is wiped after about 24 hours. If it is still running, run:"
+    echo "The VM is wiped after about 24 hours. If you are already logged in, run:"
+    echo "  bash <(curl -fsSL https://raw.githubusercontent.com/doubleDimple/shell-tools/master/google-colab/remote-init.sh)"
+    echo "From this Mac, while the VM is still up:"
     echo "  bash ${CONFIG_DIR}/init.sh"
     echo "If it is gone, open another one with:"
     echo "  bash ${CONFIG_DIR}/setup.sh"
@@ -735,7 +737,9 @@ else
     echo "  想用别的编辑器，就运行 colab-code --tunnel，把接口设为 http://127.0.0.1:11434/v1"
     echo "     模型名是 ${CODE_MODEL}。这个窗口不要关。"
     echo
-    echo "这台机器大约 24 小时后会被清掉。机器还在就执行:"
+    echo "这台机器大约 24 小时后会被清掉。已经登录机器就执行:"
+    echo "  bash <(curl -fsSL https://raw.githubusercontent.com/doubleDimple/shell-tools/master/google-colab/remote-init.sh)"
+    echo "还在 Mac 上、机器还开着就执行:"
     echo "  bash ${CONFIG_DIR}/init.sh"
     echo "机器没了就重新开机:"
     echo "  bash ${CONFIG_DIR}/setup.sh"

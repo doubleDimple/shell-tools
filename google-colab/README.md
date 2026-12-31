@@ -37,16 +37,26 @@ bash google-colab/setup.sh --gpu A100 --high-mem --model llama3.1:70b
 
 Qwen3 会再生成一个关掉推理的编程模型，避免思考文字混进代码。
 
-## 机器已经开着
+## 已经登录到机器里
 
-只装环境和开源模型，不再申请新机器：
+在虚拟机的终端里从 GitHub 下载并执行。脚本会读取这台机器的实际显卡，再列出放得下的模型，直接回车安装默认的那个。
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/doubleDimple/shell-tools/master/google-colab/remote-init.sh)
+```
+
+不要写成 `curl | bash`，那样终端被脚本占用，就选不了模型。
+
+## 在 Mac 上给已经开着的机器安装
+
+还没登录、想在 Mac 上操作时：
 
 ```bash
 bash google-colab/init.sh
 bash google-colab/init.sh --session l4 --model qwen3:14b
 ```
 
-没有开着的机器时，它会提示先开机。有多台时，优先用其中那台 GPU。模型菜单按这台机器实际的显卡给默认值，直接回车就装那个。也可以多选、选全部，或者自己填 Ollama 标签。
+没有开着的机器时，它会提示先开机。有多台时，优先用其中那台 GPU。
 
 ## 改本地项目
 
@@ -71,6 +81,7 @@ colab-code --tunnel
 
 ```bash
 colab ssh -s t4
+bash <(curl -fsSL https://raw.githubusercontent.com/doubleDimple/shell-tools/master/google-colab/remote-init.sh)
 chat
 speedtest
 ```
