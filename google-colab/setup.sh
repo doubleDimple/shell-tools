@@ -29,21 +29,21 @@ if [[ -z "$DIR" || ! -f "$DIR/lib.sh" ]]; then
     DIR="${HOME}/.config/google-colab/src"
     mkdir -p "$DIR"
     BASE="https://raw.githubusercontent.com/doubleDimple/shell-tools/master/google-colab"
-    for f in lib.sh setup.sh remote-init.sh code.sh README.md; do
+    for f in lib.sh setup.sh remote-init.sh code.sh alloc.py README.md; do
         curl -fsSL -o "$DIR/$f" "$BASE/$f"
     done
-    chmod 755 "$DIR/setup.sh" "$DIR/code.sh" "$DIR/remote-init.sh"
+    chmod 755 "$DIR/setup.sh" "$DIR/code.sh" "$DIR/remote-init.sh" "$DIR/alloc.py"
     exec bash "$DIR/setup.sh" "$@"
 fi
 # 安装要跑很久。若这时改了正在执行的脚本，bash 会读到半截引号然后报 unexpected EOF。
 # 先复制到临时目录再执行，后面的修改不影响这一次。
 if [[ -z "${COLAB_SETUP_SNAPSHOT:-}" ]]; then
     snap=$(mktemp -d "${TMPDIR:-/tmp}/google-colab-setup.XXXXXX")
-    cp "$DIR/lib.sh" "$DIR/setup.sh" "$DIR/remote-init.sh" "$DIR/code.sh" "$snap/"
+    cp "$DIR/lib.sh" "$DIR/setup.sh" "$DIR/remote-init.sh" "$DIR/code.sh" "$DIR/alloc.py" "$snap/"
     if [[ -f "$DIR/README.md" ]]; then
         cp "$DIR/README.md" "$snap/"
     fi
-    chmod 755 "$snap/setup.sh" "$snap/code.sh" "$snap/remote-init.sh"
+    chmod 755 "$snap/setup.sh" "$snap/code.sh" "$snap/remote-init.sh" "$snap/alloc.py"
     export COLAB_SETUP_SNAPSHOT=1
     exec bash "$snap/setup.sh" "$@"
 fi
@@ -507,13 +507,13 @@ sync_launcher() {
     mkdir -p "$CONFIG_DIR" "${HOME}/.local/bin"
     # 从本机配置目录运行时，源和目标是同一个文件，macOS 的 cp 会报 identical 并失败。
     if [[ "$DIR" != "$CONFIG_DIR" ]]; then
-        cp "$DIR/lib.sh" "$DIR/code.sh" "$DIR/remote-init.sh" "$DIR/setup.sh" "$CONFIG_DIR/"
+        cp "$DIR/lib.sh" "$DIR/code.sh" "$DIR/remote-init.sh" "$DIR/setup.sh" "$DIR/alloc.py" "$CONFIG_DIR/"
     fi
     cat >"${HOME}/.local/bin/colab-code" <<EOF
 #!/bin/bash
 exec bash "${CONFIG_DIR}/code.sh" "\$@"
 EOF
-    chmod 755 "${HOME}/.local/bin/colab-code" "$CONFIG_DIR"/*.sh
+    chmod 755 "${HOME}/.local/bin/colab-code" "$CONFIG_DIR"/*.sh "$CONFIG_DIR/alloc.py"
 }
 
 CTX=8192
@@ -894,18 +894,53 @@ else
     fi
 fi
 
+colab_python() {
+    local target py
+    target=$(readlink "$COLAB_BIN" 2>/dev/null || true)
+    if [[ -z "$target" ]]; then
+        target=$COLAB_BIN
+    elif [[ "$target" != /* ]]; then
+        target="$(cd "$(dirname "$COLAB_BIN")" && pwd)/$target"
+    fi
+    py="$(dirname "$target")/python"
+    if [[ -x "$py" ]]; then
+        printf '%s\n' "$py"
+        return
+    fi
+    if [[ -x "${HOME}/.local/share/google-colab-cli/bin/python" ]]; then
+        printf '%s\n' "${HOME}/.local/share/google-colab-cli/bin/python"
+        return
+    fi
+    printf '%s\n' python3
+}
+
+# 大卡走公开接口。旧的 colab new 对 L4、A100、G4、H100 几乎总是 503，只有 T4 能开出来。
+colab_allocate() {
+    local py alloc_args cli
+    py=$(colab_python)
+    if [[ -f "$DIR/alloc.py" ]]; then
+        alloc_args=(new --gpu "$GPU" --session "$SESSION" --lang "${UI_LANG:-zh}")
+        if [[ "$HIGH_MEM" == 1 ]]; then
+            alloc_args+=(--high-mem)
+        fi
+        "$py" "$DIR/alloc.py" "${alloc_args[@]}"
+        return
+    fi
+    cli=(new -s "$SESSION" --gpu "$GPU")
+    if [[ "$HIGH_MEM" == 1 ]]; then
+        cli+=(--high-mem)
+    fi
+    "$COLAB_BIN" "${cli[@]}"
+}
+
 # 申请一次。成功返回 0。失败返回 1，日志在 ALLOCATE_LOG，退出码在 ALLOCATE_STATUS。
 try_allocate_once() {
-    local new_args create_log create_pid create_start create_elapsed
+    local create_log create_pid create_start create_elapsed
     local create_label create_drawn=0 create_pct create_filled
     local create_bar create_empty create_full
-    new_args=(new -s "$SESSION" --gpu "$GPU")
-    if [[ "$HIGH_MEM" == 1 ]]; then
-        new_args+=(--high-mem)
-    fi
     create_log=$(mktemp)
     ALLOCATE_LOG=$create_log
-    "$COLAB_BIN" "${new_args[@]}" >"$create_log" 2>&1 &
+    colab_allocate >"$create_log" 2>&1 &
     create_pid=$!
     create_start=$(date +%s)
     if [[ "$UI_LANG" == "en" ]]; then
@@ -979,7 +1014,7 @@ session_is_up() {
 # Google 暂时没有这张卡，或网关 502/503/504、分配超时。这类失败可以再试。
 allocation_retryable() {
     local log="$1"
-    grep -Eiq 'HTTP 50[234]|capacity|temporarily unavailable|Allocation refused|timed out|precondition failed' "$log"
+    grep -Eiq 'HTTP 50[234]|capacity|temporarily unavailable|Allocation refused|timed out|precondition failed|NO_RUNTIMES' "$log"
 }
 
 wait_before_retry() {
