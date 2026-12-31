@@ -85,7 +85,7 @@ copy_colab_files() {
     local src="$1" dest="$2" file
     mkdir -p "$dest"
     for file in lib.sh setup.sh init.sh code.sh remote-init.sh alloc.py \
-                hermes.sh hermes_colab.py hermes_drive.py menu.py bot.sh bot.py README.md; do
+                hermes.sh hermes_colab.py hermes_drive.py telegram_roles.py menu.py bot.sh bot.py README.md; do
         if [[ -f "$src/$file" ]]; then
             cp "$src/$file" "$dest/$file"
         fi

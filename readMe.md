@@ -83,7 +83,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/doubleDimple/shell-tools/mas
 
 ## google-colab · Colab GPU、开源模型和 Hermes Agent
 
-用 `google-colab/setup.sh` 开机、管理会话和安装 Ollama 模型。运行 `chat` 对话，用 `colab-code` 编辑本机项目，或在 GPU 上启动 Hermes Agent，让它操作文件、运行命令、使用技能。终端使用无需 Telegram 凭据。可选的 Telegram 网关需要机器人 token 和允许访问的用户 ID。
+用 `google-colab/setup.sh` 开机、管理会话和安装 Ollama 模型。运行 `chat` 对话，用 `colab-code` 编辑本机项目，或在 GPU 上启动 Hermes Agent，让它操作文件、运行命令、使用技能。终端使用无需 Telegram 凭据。可选的 [Telegram 权限设置](./google-colab/README.md#telegram-管理员和普通用户) 只让管理员私聊使用 Hermes 工具，另可指定纯文字问答的用户和群。
 
 这台机器只给自己用。它没有公网地址，不要把聊天页面公开到互联网，也不要交给别人调用。会话大约 24 小时回收，磁盘清空，空闲也按小时扣计算单元。
 
@@ -96,6 +96,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/doubleDimple/shell-tools/mas
 | 开机或复用 A100，启动 Hermes | `bash google-colab/setup.sh --gpu A100 --hermes` |
 | 开机或复用 H100，恢复记忆并自动备份 | `bash google-colab/setup.sh --gpu H100 --drive` |
 | 只连接已有的 a100 并启用备份 | `bash google-colab/setup.sh --session a100 --drive` |
+| 在已有 a100 上设置 Telegram 权限并启动 | `bash google-colab/setup.sh --session a100 --telegram-setup` |
 
 `--drive` 会启用 Hermes。首次挂载 Google Drive 时按提示授权，挂载后虚拟机里的程序可访问网盘文件。退出 SSH 后机器仍会计费，单价以 `colab usage` 为准。
 

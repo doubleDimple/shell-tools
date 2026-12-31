@@ -18,6 +18,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import hermes_drive
+import telegram_roles
 from menu import choose
 
 ROOT = Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes").expanduser()
@@ -393,43 +394,93 @@ def select_profile(requested, interactive, archived=()):
     return name, profiles[name]
 
 
-def telegram_settings(home, legacy):
+def telegram_settings(home, legacy, edit=False):
     saved = env_values(home / ".env")
-
-    def get(key, hermes_key):
-        return os.getenv(key) or legacy.get(key) or saved.get(hermes_key) or ""
-
-    token = get("TG_BOT_TOKEN", "TELEGRAM_BOT_TOKEN")
-    ids = get("TG_ALLOWED_IDS", "TELEGRAM_ALLOWED_USERS")
-    if sys.stdin.isatty():
-        if not token:
-            token = getpass.getpass("TG_BOT_TOKEN > ").strip()
-        if not ids:
-            ids = input(
-                tr(
-                    "你的 Telegram 数字用户 ID，多个用逗号分隔 > ",
-                    "Your numeric Telegram user IDs, comma-separated > ",
-                )
-            ).strip()
-    if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", token):
+    tty = sys.stdin.isatty()
+    if edit and not tty:
+        raise SetupError(tr("请在交互终端设置权限", "Use a terminal to edit permissions"))
+    token = os.getenv("TG_BOT_TOKEN") or legacy.get("TG_BOT_TOKEN") or saved.get("TELEGRAM_BOT_TOKEN", "")
+    if tty and not token:
+        token = getpass.getpass("TG_BOT_TOKEN > ").strip()
+    if not re.fullmatch(r"[1-9][0-9]{0,15}:[A-Za-z0-9_-]+", token):
         raise SetupError(tr("请在 GPU 上设置有效的 TG_BOT_TOKEN", "Set a valid TG_BOT_TOKEN on the VM"))
-    ids = ",".join(piece.strip() for piece in ids.split(","))
-    if not re.fullmatch(r"[1-9][0-9]*(,[1-9][0-9]*)*", ids):
-        raise SetupError(
+
+    path = telegram_roles.policy_file(ROOT, token)
+    profile = "default" if home == ROOT else home.name
+    if path.exists():
+        current = json.loads(read_text(path))
+        if not isinstance(current, dict) or current.get("profile") != profile:
+            raise SetupError(tr("此机器人已绑定其他智能体或配置损坏", "Bot already bound or invalid policy"))
+        admin, users, groups = (current.get(k, "") for k in ("admin", "users", "groups"))
+    else:
+        # 旧名单没有角色信息。多个 ID 时必须由操作者指定唯一管理员，不能按顺序提权。
+        old = (
+            os.getenv("TG_ALLOWED_IDS")
+            or legacy.get("TG_ALLOWED_IDS")
+            or saved.get("TELEGRAM_ALLOWED_USERS", "")
+        )
+        admin = os.getenv("TG_ADMIN_ID") or legacy.get("TG_ADMIN_ID") or (old if "," not in old else "")
+        users = os.getenv("TG_USER_IDS") or legacy.get("TG_USER_IDS", "")
+        groups = os.getenv("TG_GROUP_IDS") or legacy.get("TG_GROUP_IDS", "")
+        if not admin and "," in old:
+            info(
+                tr(
+                    "旧名单有多人，请明确指定管理员，其他人需重新加入问答名单。",
+                    "Multiple old IDs. Choose one admin and add chat-only users explicitly.",
+                )
+            )
+
+    if edit or (tty and not admin):
+        info(
             tr(
-                "TG_ALLOWED_IDS 需要数字用户 ID。不会开启公共访问。",
-                "TG_ALLOWED_IDS must contain numeric user IDs. Public access is disabled.",
+                "仅管理员私聊能用 Hermes 工具。群内所有人仅可 @ 机器人问答。",
+                "Only the admin's DM gets Hermes tools. Groups get mention-only Q&A.",
             )
         )
-    # 全局名单与 Telegram 名单取并集。避免旧配置放行额外用户。
-    global_ids = saved.get("GATEWAY_ALLOWED_USERS") or os.getenv("GATEWAY_ALLOWED_USERS", "")
-    if any(uid.strip() and uid.strip() not in ids.split(",") for uid in global_ids.split(",")):
-        raise SetupError(
+        info(
             tr(
-                "请先检查 GATEWAY_ALLOWED_USERS，其中有 Telegram 名单外的用户。",
-                "Review GATEWAY_ALLOWED_USERS. It would authorize extra Telegram users.",
+                "回车保留，多个 ID 用英文逗号分隔，输入 - 清空可选项。",
+                "Enter keeps a value. Use commas for lists and - to clear optional lists.",
             )
         )
+
+        def prompt(label, value):
+            entered = input(f"  {label} [{value or '—'}] > ").strip()
+            return "" if entered == "-" else entered or value
+
+        admin = prompt(tr("管理员个人 ID（仅一人）", "Admin user ID (one)"), admin)
+        users = prompt(tr("只问答的私聊用户 ID（可空）", "DM chat-only IDs (optional)"), users)
+        groups = prompt(
+            tr("允许 @ 问答的群 ID（负数，可空）", "Group IDs for Q&A (negative, optional)"), groups
+        )
+
+    try:
+        roles = telegram_roles.validate(admin, users, groups)
+    except (TypeError, ValueError) as error:
+        raise SetupError(
+            tr(
+                "请填写唯一管理员的数字 ID。普通用户填其他正整数，群 ID 填负整数。",
+                "Set one numeric admin ID. Use other positive user IDs and negative group IDs.",
+            )
+        ) from error
+
+    # 原生授权还会合并全局名单和历史配对。不要让它们在插件未加载时扩大授权。
+    for source in (os.environ, saved, env_values(ROOT / ".env")):
+        ids = source.get("GATEWAY_ALLOWED_USERS", "").split(",")
+        if any(uid.strip() and uid.strip() != roles["admin"] for uid in ids):
+            raise SetupError(
+                tr(
+                    "GATEWAY_ALLOWED_USERS 中有其他用户，请检查后再启动。",
+                    "Remove extra GATEWAY_ALLOWED_USERS before starting.",
+                )
+            )
+    for folder in (home / "pairing", home / "platforms" / "pairing"):
+        approved = json.loads(read_text(folder / "telegram-approved.json") or "{}")
+        if not isinstance(approved, dict) or set(approved) - {roles["admin"]}:
+            raise SetupError(
+                tr("请先检查并撤销其他 Telegram 配对", "Review and revoke other Telegram pairings")
+                + f"  hermes -p {profile} pairing list"
+            )
     old_pid = read_text(Path("/var/run/colab-bot.pid")).strip()
     if old_pid.isdigit() and Path(f"/proc/{old_pid}").exists() and legacy.get("TG_BOT_TOKEN") == token:
         raise SetupError(
@@ -438,13 +489,66 @@ def telegram_settings(home, legacy):
                 "Stop the chat bot using this Telegram token first.",
             )
         )
+    return {"token": token, "profile": profile, **roles}
+
+
+def telegram_env(settings):
+    # 原生 Hermes 不接收任何问答用户或群授权。正数的个人 ID 不匹配任何群的负 ID。
     return {
-        "TELEGRAM_BOT_TOKEN": token,
-        "TELEGRAM_ALLOWED_USERS": ids,
-        "TELEGRAM_GROUP_ALLOWED_USERS": ids,
+        "TELEGRAM_BOT_TOKEN": settings["token"],
+        "TELEGRAM_ALLOWED_USERS": settings["admin"],
+        "TELEGRAM_GROUP_ALLOWED_USERS": "",
         "TELEGRAM_GROUP_ALLOWED_CHATS": "",
+        "TELEGRAM_ALLOWED_CHATS": settings["admin"],
+        "TELEGRAM_REQUIRE_MENTION": "true",
         "TELEGRAM_GUEST_MODE": "false",
+        "TELEGRAM_OBSERVE_UNMENTIONED_GROUP_MESSAGES": "false",
+        "TELEGRAM_ALLOW_BOTS": "none",
     }
+
+
+def enable_roles(home, config):
+    if config.get("plugins") is None:
+        config["plugins"] = {}
+    plugins = config["plugins"]
+    name = telegram_roles.NAME
+    if (
+        not isinstance(plugins, dict)
+        or not isinstance(plugins.get("enabled", []), list)
+        or not isinstance(plugins.get("disabled", []), list)
+        or name in plugins.get("disabled", [])
+        or plugins.get("isolation", "in_process") != "in_process"
+    ):
+        raise SetupError(
+            tr("请检查 Hermes 插件设置", "Check Hermes plugin settings") + f"  {home}/config.yaml"
+        )
+    enabled = plugins.setdefault("enabled", [])
+    if name not in enabled:
+        enabled.append(name)
+    folder = home / "plugins" / name
+    if folder.is_symlink() or folder.parent.is_symlink():
+        raise SetupError(f"Check symlink {folder}")
+    folder.mkdir(parents=True, mode=0o700, exist_ok=True)
+    write_private(folder / "__init__.py", Path(telegram_roles.__file__).read_text(encoding="utf-8"))
+    write_private(folder / "plugin.yaml", f"name: {name}\nversion: '1.0.0'\nkind: standalone\n")
+
+
+def save_roles(home, config, settings, alias, yaml):
+    # 多智能体网关从 default 启动，同时支持 Hermes 的单独 profile 插件目录。
+    enable_roles(home, config)
+    if home != ROOT:
+        default_path = ROOT / "config.yaml"
+        raw, base = read_config(default_path, yaml)
+        enable_roles(ROOT, base)
+        if raw and not (ROOT / "config.yaml.pre-colab").exists():
+            write_private(ROOT / "config.yaml.pre-colab", raw)
+        write_private(default_path, yaml.safe_dump(base, allow_unicode=True, sort_keys=False))
+    path = telegram_roles.policy_file(ROOT, settings["token"])
+    if path.parent.is_symlink():
+        raise SetupError(f"Check symlink {path.parent}")
+    path.parent.mkdir(exist_ok=True, mode=0o700)
+    policy = {key: settings[key] for key in ("admin", "users", "groups", "profile")}
+    write_private(path, json.dumps({**policy, "model": alias}) + "\n")
 
 
 def load_yaml():
@@ -463,10 +567,7 @@ def load_yaml():
     return yaml
 
 
-def configure(home, alias, telegram, base=None):
-    yaml = load_yaml()
-    home.mkdir(mode=0o700, parents=True, exist_ok=True)
-    path = home / "config.yaml"
+def read_config(path, yaml):
     raw = read_text(path)
     try:
         config = yaml.safe_load(raw) if raw.strip() else {}
@@ -478,6 +579,38 @@ def configure(home, alias, telegram, base=None):
         config = {}
     if not isinstance(config, dict):
         raise SetupError(tr(f"请检查配置格式 {path}", f"Check the format of {path}"))
+    return raw, config
+
+
+def remove_telegram_grants(parent):
+    # 各版本 Hermes 支持顶层 telegram 和 platforms.telegram.extra 两种写法。
+    platforms = parent.get("platforms") or {}
+    if not isinstance(platforms, dict):
+        raise SetupError("Invalid Hermes platforms configuration")
+    for section in (parent.get("telegram"), platforms.get("telegram")):
+        if not isinstance(section, dict):
+            continue
+        for block in (section, section.get("extra")):
+            if not isinstance(block, dict):
+                continue
+            for key in (
+                "allow_from",
+                "group_allow_from",
+                "group_allowed_chats",
+                "allowed_chats",
+                "guest_mode",
+                "allow_all_users",
+                "allow_bots",
+                "observe_unmentioned_group_messages",
+            ):
+                block.pop(key, None)
+
+
+def configure(home, alias, telegram, base=None):
+    yaml = load_yaml()
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = home / "config.yaml"
+    raw, config = read_config(path, yaml)
     for key in ("terminal", "gateway"):
         # 官方模板的 gateway 下只有注释，YAML 解析后是 null。
         if config.get(key) is None:
@@ -502,6 +635,10 @@ def configure(home, alias, telegram, base=None):
     config["gateway"]["allow_all_users"] = False
     if telegram:
         config["gateway"]["unauthorized_dm_behavior"] = "ignore"
+        # 旧配置中，群 ID 能直接放行全群。仅接管 Telegram 授权字段，保留其他平台的配置。
+        remove_telegram_grants(config)
+        remove_telegram_grants(config["gateway"])
+        save_roles(home, config, telegram, alias, yaml)
     # 只备份首次接管前的配置，重复安装不覆盖原始副本。
     backup = home / "config.yaml.pre-colab"
     if raw and not backup.exists():
@@ -510,15 +647,17 @@ def configure(home, alias, telegram, base=None):
     if base:
         env["COLAB_BASE_MODEL"] = validate_tag(base)
     if telegram:
-        env.update(telegram)
+        env.update(telegram_env(telegram))
     patch_env(home / ".env", env)
     write_private(path, yaml.safe_dump(config, allow_unicode=True, sort_keys=False))
 
 
-def start_gateway(profile):
+def start_gateway(profile, telegram):
     log = ROOT / "logs" / "colab-gateway.log"
     log.parent.mkdir(parents=True, exist_ok=True)
     state_path = ROOT / "gateway_state.json"
+    ready = telegram_roles.policy_file(ROOT, telegram["token"]).with_suffix(".ready")
+    ready.unlink(missing_ok=True)
     key = "telegram" if profile == "default" else f"{profile}:telegram"
     command = ["hermes", "-p", "default", "gateway", "run"]
     # 仅替换本脚本上次启动的网关。其他网关交给 Hermes 自己判断冲突。
@@ -550,8 +689,22 @@ def start_gateway(profile):
                 platforms = state.get("platforms", {})
                 entry = platforms.get(key) or platforms.get(f"{profile}:telegram", {})
                 if state.get("gateway_state") == "running" and entry.get("state") == "connected":
+                    if read_text(ready).strip() != str(process.pid):
+                        raise SetupError(
+                            tr(
+                                "Telegram 权限插件没有加载，已停止新网关。请检查 Hermes 版本与日志。",
+                                "Telegram access plugin did not load. New gateway stopped. Check Hermes and logs.",
+                            )
+                            + f"  {log}"
+                        )
                     write_private(pid_path, f"{process.pid}\n")
                     info(tr(f"Telegram 已连接，日志 {log}", f"Telegram connected, log {log}"))
+                    info(
+                        tr(
+                            "管理员请私聊。群内 @ 仅问答。用 /id@机器人用户名 私下获取群 ID。",
+                            "Admin tools in DM only. Use /id@botname in a group to get its ID privately.",
+                        )
+                    )
                     return process
                 if state.get("gateway_state") == "startup_failed":
                     break
@@ -649,8 +802,10 @@ def main():
     )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--telegram", "--daemon", action="store_true", help="启动 Telegram / start gateway")
+    mode.add_argument("--telegram-setup", action="store_true", help="编辑权限并启动 / edit roles and start")
     mode.add_argument("--no-launch", action="store_true", help="配置后退出 / configure only")
     args = parser.parse_args()
+    args.telegram = args.telegram or args.telegram_setup
     LANG = args.lang
     if not WORKSPACE.is_dir() or sys.platform != "linux":
         raise SetupError(
@@ -689,7 +844,7 @@ def main():
             return
 
     legacy = env_values(BOT_ENV)
-    telegram = telegram_settings(home, legacy) if args.telegram else {}
+    telegram = telegram_settings(home, legacy, args.telegram_setup) if args.telegram else {}
     name, memory = gpu_info()
     recommended = recommended_model(memory)
     gpu = f"{name} · {memory} MiB" if memory else name
@@ -724,8 +879,11 @@ def main():
         save_drive(backup)
     # 让每个 profile 只读取自己的凭据，避免把命名智能体的 token 传给默认智能体。
     os.environ.update(TELEGRAM_ALLOW_ALL_USERS="false", GATEWAY_ALLOW_ALL_USERS="false")
-    for key in telegram:
-        os.environ.pop(key, None)
+    if telegram:
+        for key in telegram_env(telegram):
+            os.environ.pop(key, None)
+        for key in ("TG_BOT_TOKEN", "TG_ADMIN_ID", "TG_ALLOWED_IDS", "TG_USER_IDS", "TG_GROUP_IDS"):
+            os.environ.pop(key, None)
     command = ["hermes", "-p", profile, "--cli"]
     print(f"\n  ✓ {profile}  ·  {tag}  ·  {CONTEXT}  ·  {WORKSPACE}")
     if backup:
@@ -736,7 +894,7 @@ def main():
     else:
         info(tr("在 GPU 上再次进入", "Reopen on the GPU") + "   " + " ".join(command))
     if args.telegram:
-        gateway = start_gateway(profile)
+        gateway = start_gateway(profile, telegram)
         if backup:
             watch_gateway(backup, gateway.pid)
     elif not args.no_launch and sys.stdin.isatty() and sys.stdout.isatty():

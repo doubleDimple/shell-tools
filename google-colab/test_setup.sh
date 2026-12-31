@@ -107,6 +107,8 @@ check_status 2 --gpu A100 --session foo --hermes
 check_status 2 --session a100 --high-mem
 check_status 2 --gpu L4 --high-mem
 check_status 2 --telegram --no-launch
+check_status 2 --telegram-setup --no-launch
+check_status 2 --telegram-setup --drive-backup
 check_status 2 --drive --drive-backup
 check_status 2 --drive-restore --gpu A100
 check_status 2 --drive-backup --telegram
@@ -115,7 +117,7 @@ check_status 2 --drive --profile ../bad
 echo '[a100] local | Hardware: A100 | Shape: Standard | Variant: GPU' >"$tmp/sessions"
 check_status 0 --hermes --no-launch --lang en --profile coder --model qwen3.5:35b
 grep -qx -- '--lang en --model qwen3.5:35b --profile coder --no-launch' "$tmp/received"
-for f in menu.py hermes_colab.py hermes_drive.py remote-init.sh hermes.sh; do
+for f in menu.py hermes_colab.py hermes_drive.py telegram_roles.py remote-init.sh hermes.sh; do
     grep -qx "$f" "$tmp/files"
 done
 check_status 0 --gpu A100 --hermes
@@ -123,6 +125,8 @@ check_status 0 --hermes --session a100 --telegram
 grep -qx -- '--lang zh --telegram' "$tmp/received"
 check_status 0 --drive --telegram --session a100
 grep -qx -- '--lang zh --telegram --drive' "$tmp/received"
+check_status 0 --session a100 --telegram-setup --profile coder --drive
+grep -qx -- '--lang zh --profile coder --telegram-setup --drive' "$tmp/received"
 check_status 0 --drive-restore --profile coder
 grep -qx -- '--lang zh --profile coder --drive-restore' "$tmp/received"
 if grep -qx drivemount "$tmp/actions"; then exit 1; fi

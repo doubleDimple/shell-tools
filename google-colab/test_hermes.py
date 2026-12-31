@@ -155,19 +155,63 @@ class AgentTests(unittest.TestCase):
             agent.select_profile("../dev", False)
         with patch.dict(os.environ, {}, clear=True), patch.object(sys.stdin, "isatty", return_value=False):
             settings = {"TG_BOT_TOKEN": "123:abc_DEF"}
-            for ids in ("", "*", "-42", "1,bob"):
+            for ids in ("", "*", "-42", "1,bob", "42, 73"):
                 settings["TG_ALLOWED_IDS"] = ids
                 with self.assertRaises(agent.SetupError):
                     agent.telegram_settings(home, settings)
-            settings["TG_ALLOWED_IDS"] = "42, 73"
+            settings.update(TG_ADMIN_ID="42", TG_USER_IDS="73", TG_GROUP_IDS="-10078")
             telegram = agent.telegram_settings(home, settings)
             agent.configure(home, "model", telegram)
-        self.assertFalse((self.root / "config.yaml").exists())
-        self.assertEqual(agent.env_values(home / ".env")["TELEGRAM_ALLOWED_USERS"], "42,73")
+            self.assertEqual(agent.telegram_settings(home, {}), telegram)
+        self.assertFalse((self.root / ".env").exists())
+        for folder in (home, self.root):
+            config = yaml.safe_load((folder / "config.yaml").read_text())
+            self.assertIn("colab-telegram-roles", config["plugins"]["enabled"])
+            plugin = folder / "plugins" / "colab-telegram-roles"
+            self.assertTrue((plugin / "__init__.py").is_file())
+        self.assertNotIn("model", yaml.safe_load((self.root / "config.yaml").read_text()))
+        env = agent.env_values(home / ".env")
+        self.assertEqual(env["TELEGRAM_ALLOWED_USERS"], "42")
+        self.assertEqual(env["TELEGRAM_GROUP_ALLOWED_USERS"], "")
+        self.assertEqual(env["TELEGRAM_GROUP_ALLOWED_CHATS"], "")
+        self.assertEqual(env["TELEGRAM_ALLOW_ALL_USERS"], "false")
+        policy = self.root / "colab-telegram" / "123.json"
+        self.assertEqual(policy.stat().st_mode & 0o777, 0o600)
+        self.assertNotIn("abc_DEF", policy.read_text())
         self.assertNotIn("abc_DEF", (home / "config.yaml").read_text())
+
+    def test_telegram_edit_and_revoke(self):
+        settings = {"TG_BOT_TOKEN": "123:abc_DEF", "TG_ALLOWED_IDS": "42"}
+        (self.root / "config.yaml").write_text(
+            "telegram:\n  group_allowed_chats: ['*']\n  extra:\n    guest_mode: true\n    reactions: false\n"
+        )
+        with patch.dict(os.environ, {}, clear=True), patch.object(sys.stdin, "isatty", return_value=True):
+            with patch("builtins.input", side_effect=["", "73, 74", "-1001,-1002"]):
+                telegram = agent.telegram_settings(self.root, settings, True)
+                agent.configure(self.root, "model", telegram)
+            self.assertEqual(telegram["admin"], "42")
+            self.assertEqual(telegram["users"], "73,74")
+            with patch("builtins.input", side_effect=["99", "-", "-"]):
+                telegram = agent.telegram_settings(self.root, settings, True)
+                agent.configure(self.root, "model", telegram)
+            current = agent.telegram_settings(self.root, settings)
+            self.assertEqual((current["admin"], current["groups"], current["users"]), ("99", "", ""))
+            config = yaml.safe_load((self.root / "config.yaml").read_text())
+            self.assertEqual(config["telegram"], {"extra": {"reactions": False}})
+            self.assertEqual(config["plugins"]["enabled"].count("colab-telegram-roles"), 1)
+            self.assertEqual(agent.env_values(self.root / ".env")["TELEGRAM_ALLOWED_USERS"], "99")
+            with patch.dict(os.environ, {"GATEWAY_ALLOWED_USERS": "1"}), self.assertRaises(agent.SetupError):
+                agent.telegram_settings(self.root, {})
+            (self.root / "pairing").mkdir()
+            (self.root / "pairing" / "telegram-approved.json").write_text('{"42": {}}')
+            with self.assertRaisesRegex(agent.SetupError, "pairing list"):
+                agent.telegram_settings(self.root, {})
 
     def test_gateway_needs_a_live_connected_telegram(self):
         state = self.root / "gateway_state.json"
+        settings = {"token": "123:fake"}
+        ready = self.root / "colab-telegram" / "123.ready"
+        ready.parent.mkdir()
         with patch.object(subprocess, "Popen") as launch, patch.object(agent.time, "sleep"):
             child = launch.return_value
             child.pid = 42
@@ -178,15 +222,20 @@ class AgentTests(unittest.TestCase):
                 )
             )
             with self.assertRaises(agent.SetupError):
-                agent.start_gateway("default")
+                agent.start_gateway("default", settings)
             child.terminate.assert_called_once()
             state.write_text(
                 json.dumps(
                     {"pid": 42, "gateway_state": "running", "platforms": {"telegram": {"state": "connected"}}}
                 )
             )
-            agent.start_gateway("default")
-            child.terminate.assert_called_once()
+            ready.write_text("42")
+            with self.assertRaisesRegex(agent.SetupError, "权限插件"):
+                agent.start_gateway("default", settings)
+            self.assertEqual(child.terminate.call_count, 2)
+            child.poll.side_effect = lambda: ready.write_text("42") and None
+            agent.start_gateway("default", settings)
+            self.assertEqual(child.terminate.call_count, 2)
 
     def test_model_fallback(self):
         self.assertEqual(agent.recommended_model(40536), "qwen3.5:35b")

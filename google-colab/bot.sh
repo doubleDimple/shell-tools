@@ -37,6 +37,16 @@ set -a
 source "$ENV_FILE"
 set +a
 
+# 分级授权必须由 Hermes 的 Telegram 插件处理，防止旧程序以空白名单接管同一个 bot。
+if [[ -n "${TG_BOT_TOKEN:-}" ]]; then
+    bot_id=${TG_BOT_TOKEN%%:*}
+    if [[ -n "${TG_ADMIN_ID:-}${TG_USER_IDS:-}${TG_GROUP_IDS:-}" ||
+          -f "${HERMES_HOME:-$HOME/.hermes}/colab-telegram/${bot_id}.json" ]]; then
+        echo "这个机器人使用分级权限。请用 setup.sh --telegram-setup 配置，或用 --telegram 启动。" >&2
+        exit 1
+    fi
+fi
+
 if [[ -z "${OLLAMA_MODEL:-}" && -f /usr/local/bin/chat ]]; then
     OLLAMA_MODEL=$(sed -n 's/^exec ollama run \([^ ]*\).*/\1/p' /usr/local/bin/chat | head -n 1)
     export OLLAMA_MODEL
@@ -59,10 +69,9 @@ if [[ "${1:-}" == "--daemon" ]]; then
     DAEMON=1
 fi
 
-if [[ -f /var/run/hermes-gateway.pid ]] && kill -0 "$(cat /var/run/hermes-gateway.pid)" >/dev/null 2>&1; then
-    echo "停掉正在运行的 Hermes，避免和这个机器人同时占用同一个 Telegram token。"
-    kill "$(cat /var/run/hermes-gateway.pid)" >/dev/null 2>&1 || true
-    rm -f /var/run/hermes-gateway.pid
+if [[ -n "${TG_BOT_TOKEN:-}" && -f /var/run/hermes-gateway.pid ]] && kill -0 "$(cat /var/run/hermes-gateway.pid)" >/dev/null 2>&1; then
+    echo "Hermes 网关正在运行，请先核对 Telegram token，避免同时启动两个机器人。" >&2
+    exit 1
 fi
 
 if [[ "$DAEMON" == 1 ]]; then

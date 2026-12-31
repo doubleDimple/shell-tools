@@ -165,24 +165,59 @@ drive.mount("/content/drive")
 - `--telegram --drive` 在网关运行时定时备份，错误日志在 `~/.hermes/logs/colab-drive.log`。`--no-launch --drive` 只恢复和保存一次。直接运行 `hermes --cli` 不会启动定时备份。
 - 同一智能体建议一次只在一台机器上使用。突然回收可能丢掉尚未同步的最新改动。主动关机前退出 Hermes，确认网盘里有最新 ZIP。若最新 ZIP 校验失败，先将它移到其他目录，再运行 `--drive-restore` 从上一份备份补齐缺失文件。
 
-### 可选的 Telegram 网关
+### Telegram 管理员和普通用户
+
+一个机器人对应一个智能体。只有**唯一管理员本人的 Telegram 私聊**进入 Hermes，保留 Hermes 的工具权限和操作确认。普通问答直接调用这台 GPU 的 Ollama，不传工具、聊天历史、记忆、文件或被引用消息，不把回答交给 Hermes 执行。
+
+| 谁在什么地方发消息 | 处理方式 |
+| --- | --- |
+| 管理员私聊 | 使用 Hermes，可以操作终端和文件，确认按钮也只在这里生效 |
+| 私聊问答名单内的普通用户 | 仅文字问答，每次独立，不能调用工具或批准操作 |
+| 已开放群的真人成员，包括管理员 | 明确 `@机器人用户名 问题` 或 `/ask@机器人用户名 问题` 时才做文字问答，结果发在群里 |
+| 未授权私聊、未开放群、普通群消息、匿名发言或其他机器人 | 忽略。管理员在群里查询群 ID 是唯一例外 |
+
+#### 在 Mac 或 GPU 上配置
+
+在 **Mac 任意目录**运行，以下示例使用已有的 `a100` 会话。也可用 `--gpu A100` 开机，或只运行 `colab-setup` 选择「Telegram · 设置管理员、问答用户和群」。
 
 ```bash
-bash google-colab/setup.sh --telegram --session a100
+colab-setup --session a100 --telegram-setup
 ```
 
-在 GPU 终端输入 BotFather 给的 token 和你的 Telegram 数字用户 ID。输入 token 时隐藏内容。多个 ID 用英文逗号分隔。也可以预先将 `TG_BOT_TOKEN` 和 `TG_ALLOWED_IDS` 写入 GPU 上权限为 `600` 的 `/root/colab-bot.env`，参见 [bot.env.example](bot.env.example)。脚本在 GPU 上读取凭据并写入所选智能体的 `.env`，不会将凭据下载到外部电脑。
-
-网关可以在虚拟机上执行命令。请只授权自己的账号。旧版只填 token 的配置需要补充 ID。已有智能体请同时检查 [Telegram 授权](https://hermesagent.com/docs/user-guide/messaging/telegram)和之前批准的配对。普通聊天机器人与 Hermes 不可同时使用同一 token。网关确认 Telegram 已连接后，即可退出 SSH。
+**已经登录 GPU** 时，在仓库的 `google-colab` 目录运行 `bash setup.sh --telegram-setup`。没有仓库时可以直接运行以下命令。
 
 ```bash
-# 在 GPU 上运行
+bash <(curl -fsSL https://raw.githubusercontent.com/doubleDimple/shell-tools/master/google-colab/setup.sh) --telegram-setup
+```
+
+两个入口都在 GPU 端读取和保存设置。使用命名智能体时加上 `--profile coder`，需要自动备份时同时加上 `--drive`。首次使用时按提示输入 [BotFather](https://t.me/BotFather) 提供的 token，输入时隐藏内容。不要把 token 写入命令行、仓库或聊天记录。
+
+1. **管理员个人 ID** 只填自己的 Telegram 数字用户 ID，例如 `123456789`。这个人可以操作 GPU，也可能访问已经挂载的网盘。不要填用户名、群 ID 或机器人 ID。
+2. **私聊问答用户** 可以留空。允许朋友私聊问答时填 `234567890,345678901`。他们无需加入此名单也能在已开放群中提问。
+3. **问答群 ID** 默认留空。管理员先私聊机器人发送 `/start`，再把机器人加入群，在群里发送 `/id@机器人用户名`。机器人会私聊管理员返回群 ID。重新运行 `--telegram-setup`，填入类似 `-1001234567890` 的负数。多个群用英文逗号分隔。
+4. **更新和撤销** 时回车保留原值，输入 `-` 清空一整项可选名单。若要移除其中一人，输入剩余用户的完整名单。只有网关重启并确认权限插件加载成功后，才算应用完成。
+
+建议保持 [Telegram 隐私模式](https://core.telegram.org/bots/features#privacy-mode) 开启，无需给机器人群管理员权限。如果普通 @ 没有送达，使用 `/ask@机器人用户名 北京的冬天有什么特点`。普通用户可以询问编程知识，模型也能返回代码文本，但不会在 GPU 上运行。群问答仍消耗 GPU 资源，请只开放信任的群。
+
+#### 重启、迁移和排查
+
+```bash
+# Mac 上复用已保存的权限并启动
+colab-setup --session a100 --telegram
+
+# GPU 上查看当前网关和默认智能体的配对
 hermes gateway status
+hermes -p default pairing list
 tail -n 40 ~/.hermes/logs/colab-gateway.log
+
+# 只停止网关，GPU 仍按时计费
 hermes gateway stop
 ```
 
-停止网关不会关闭 GPU。企业微信普通聊天仍使用 `bot.sh` 和 `bot.env.example`。
+- 首次启动也可预填 GPU 上权限为 `600` 的 `/root/colab-bot.env`，格式见 [bot.env.example](bot.env.example)。旧版 `TG_ALLOWED_IDS` 只有一个 ID 时可以沿用为管理员。多人名单必须明确指定一人，其他人按需重新加入问答名单。
+- 角色按机器人保存在 GPU 的 `~/.hermes/colab-telegram/<机器人数字ID>.json`，后续以保存的权限为准，用 `--telegram-setup` 修改。token 在所选智能体的 `.env` 中。脚本不会把这两个文件同步到 Google Drive 或下载到 Mac。更换机器后要重新配置。
+- 脚本为 Hermes 安装 [Telegram 消息处理插件](https://hermesagent.com/docs/developer-guide/plugins)。若发现额外配对或全局授权，会要求先检查。确认后可用 `hermes -p default pairing revoke telegram 用户数字ID` 撤销旧配对。使用命名智能体时替换 `default`。不要把问答用户或群加入 [Hermes 原生授权名单](https://hermesagent.com/docs/user-guide/messaging/telegram)，那会给他们智能体访问权限。
+- 旧版 `bot.sh` 与 Hermes 的分级权限相互独立。不要让两者使用同一 token。企业微信普通聊天仍使用 `bot.sh`。
 
 ## 这台机器能做什么
 
@@ -248,7 +283,7 @@ bash google-colab/setup.sh
 
 脚本先看自己跑在哪。在 Colab GPU 上（Linux，有 `/content`，并且有显卡或 Colab 的标记）直接打开配置界面。在 Mac 或其他电脑上，也是同一个界面，配置写到正在运行的 GPU 上。带 `--gpu`、`--model` 或 `--all` 时跳过界面，按参数安装。
 
-界面用方向键或 j/k 移动，回车确认，`q` 取消。第一项启用 Hermes，第二项连接 Telegram。没有运行中的机器时先选择 GPU。只需聊天和编程时，选「会话管理」开机，或给已有机器安装模型。
+界面用方向键或 j/k 移动，回车确认，`q` 取消。第一项启用 Hermes，第二项设置 Telegram 权限并启动。没有运行中的机器时先选择 GPU。只需聊天和编程时，选「会话管理」开机，或给已有机器安装模型。
 
 外面的电脑上，没有 `colab` 命令会自动安装到 `~/.local/bin/colab`。已经安装了就检查是否登录；没登录就走 Colab 自己的授权：终端里给出链接，用浏览器登录后把授权码粘贴回来。
 
@@ -322,11 +357,11 @@ colab-code --tunnel
 
 ## 离线检查
 
-在项目的 `google-colab` 目录运行。Python 测试需要 Python 3.10+ 和 PyYAML。测试只用临时目录和模拟接口。
+在项目的 `google-colab` 目录运行。Python 测试需要 Python 3.10+ 和 PyYAML。完整的 Telegram 消息分发测试还需要 `python-telegram-bot==22.8`，缺少时会跳过这些用例。测试只用临时目录和模拟接口。
 
 ```bash
 bash test_setup.sh
-python3 -m unittest -v test_alloc test_hermes test_drive
+python3 -m unittest -v test_alloc test_hermes test_drive test_telegram
 ```
 
 ## 常用命令

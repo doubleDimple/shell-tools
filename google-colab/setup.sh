@@ -32,7 +32,7 @@ if [[ -z "$DIR" || ! -f "$DIR/lib.sh" ]]; then
     DIR="${HOME}/.config/google-colab/src"
     mkdir -p "$DIR"
     BASE="https://raw.githubusercontent.com/doubleDimple/shell-tools/master/google-colab"
-    for f in lib.sh setup.sh init.sh remote-init.sh code.sh alloc.py bot.sh hermes.sh hermes_colab.py hermes_drive.py menu.py bot.py README.md; do
+    for f in lib.sh setup.sh init.sh remote-init.sh code.sh alloc.py bot.sh hermes.sh hermes_colab.py hermes_drive.py telegram_roles.py menu.py bot.py README.md; do
         curl -fsSL --retry 3 -o "$DIR/$f" "$BASE/$f"
     done
     chmod 755 "$DIR/setup.sh" "$DIR/init.sh" "$DIR/code.sh" "$DIR/remote-init.sh" "$DIR/alloc.py" "$DIR/bot.sh" "$DIR/hermes.sh"
@@ -60,6 +60,7 @@ HERMES=0
 HERMES_CHOOSE=0
 NO_LAUNCH=0
 TELEGRAM=0
+TELEGRAM_SETUP=0
 SESSION_ARG=""
 PROFILE=""
 DRIVE=""
@@ -75,6 +76,7 @@ Colab  /  Ollama + Hermes Agent
   bash setup.sh                                       打开控制台 / Control panel
   bash setup.sh --hermes                              启用智能体 / Start an agent
   bash setup.sh --hermes --session a100               复用会话 / Existing session
+  bash setup.sh --session a100 --telegram-setup       设置机器人权限 / Configure bot access
   bash setup.sh --gpu A100 --hermes --drive           开机并恢复记忆 / Open and restore
   bash setup.sh --gpu A100 --hermes --model qwen3.5:35b
   bash setup.sh --gpu T4 --model qwen3:14b,qwen3:8b
@@ -84,7 +86,8 @@ Colab  /  Ollama + Hermes Agent
   --drive           从 Google Drive 恢复并自动备份 / Restore and auto-save to Drive
   --drive-backup    只备份到 Google Drive / Back up now without launching Hermes
   --drive-restore   只恢复缺少的文件 / Restore missing files without launching Hermes
-  --telegram        改为启动受限 Telegram 网关 / Start a private Telegram gateway
+  --telegram        启动 Telegram，复用权限 / Start Telegram with saved access rules
+  --telegram-setup  设置管理员、问答用户和群并启动 / Configure Telegram roles and start
   --no-launch       只安装、验证和配置 / Configure Hermes without opening the CLI
   --session NAME    在已有会话中启用 Hermes / Use an existing VM for Hermes
   --gpu GPU         T4, L4, A100, G4, H100   创建或复用 / Open or reuse
@@ -118,6 +121,7 @@ while [[ $# -gt 0 ]]; do
         --session) SESSION_ARG="$2"; HERMES=1; shift 2 ;;
         --profile) PROFILE="$2"; HERMES=1; shift 2 ;;
         --telegram) TELEGRAM=1; HERMES=1; shift ;;
+        --telegram-setup) TELEGRAM_SETUP=1; TELEGRAM=1; HERMES=1; shift ;;
         --no-launch) NO_LAUNCH=1; HERMES=1; shift ;;
         --lang)
             case "$2" in
@@ -661,7 +665,11 @@ run_hermes() {
         args+=(--choose)
     fi
     if [[ -n "$PROFILE" ]]; then args+=(--profile "$PROFILE"); fi
-    if [[ "$TELEGRAM" == 1 ]]; then args+=(--telegram); fi
+    if [[ "$TELEGRAM_SETUP" == 1 ]]; then
+        args+=(--telegram-setup)
+    elif [[ "$TELEGRAM" == 1 ]]; then
+        args+=(--telegram)
+    fi
     if [[ "$NO_LAUNCH" == 1 ]]; then args+=(--no-launch); fi
     if [[ -n "$DRIVE" ]]; then args+=("$DRIVE"); fi
     if on_gpu_vm; then
@@ -683,7 +691,7 @@ run_hermes() {
     fi
     package=$(mktemp)
     remote="/tmp/colab-agent-${package##*/}.tar.gz"
-    COPYFILE_DISABLE=1 tar -czf "$package" -C "$DIR" hermes.sh hermes_colab.py hermes_drive.py menu.py remote-init.sh
+    COPYFILE_DISABLE=1 tar -czf "$package" -C "$DIR" hermes.sh hermes_colab.py hermes_drive.py telegram_roles.py menu.py remote-init.sh
     if ! "$COLAB_BIN" upload -s "$SESSION" "$package" "$remote"; then
         rm -f "$package"
         err "$(localize '上传失败，未运行安装脚本' 'Upload failed. Installer was not run')"
@@ -716,6 +724,7 @@ setup_menu() {
     while true; do
         HERMES=0
         TELEGRAM=0
+        TELEGRAM_SETUP=0
         DRIVE=""
         items=()
         if [[ "$where" == local ]]; then
@@ -727,7 +736,7 @@ setup_menu() {
                             "$count running · Hermes and models run on the GPU")
         fi
         items+=("$(localize '启用 Hermes · 选择智能体和模型' 'Start Hermes · choose agent and model')"
-                "$(localize '连接 Telegram · 仅允许指定用户' 'Connect Telegram · authorized users only')")
+                "$(localize 'Telegram · 设置管理员、问答用户和群' 'Telegram · admin, chat users and groups')")
         if [[ "$where" == local ]]; then
             items+=("$(localize '安装或切换聊天模型' 'Install or switch chat models')"
                     "$(localize '普通聊天' 'Chat with the model')")
@@ -751,7 +760,7 @@ setup_menu() {
             0|1)
                 HERMES=1
                 HERMES_CHOOSE=1
-                if [[ "$sel" == 1 ]]; then TELEGRAM=1; fi
+                if [[ "$sel" == 1 ]]; then TELEGRAM=1; TELEGRAM_SETUP=1; fi
                 if [[ "$where" == local ]]; then
                     run_hermes
                 elif [[ "$count" -eq 0 ]]; then
