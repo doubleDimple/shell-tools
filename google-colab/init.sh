@@ -62,6 +62,7 @@ LANG_SET=0
 VRAM_ARG=""
 CTX_ARG=""
 HIGH_MEM=0
+GPU_KNOWN=0
 
 usage() {
     cat <<EOF
@@ -273,15 +274,24 @@ choose_models() {
     fi
     rec=$(recommend_tag)
     promote_recommended "$rec"
+    if [[ "${visible_tags[0]}" != "$rec" ]]; then
+        rec="${visible_tags[0]}"
+    fi
     echo
     if [[ "$UI_LANG" == "en" ]]; then
-        echo -e "${BOLD}${CYAN}=== Open models that fit on ${GPU} ${VRAM}GB ===${NC}"
-        echo -e "${YELLOW}$(recommend_note)${NC}"
-        echo -e "${BOLD}${BRIGHT_GREEN}Press Enter to install 1)${NC}"
+        echo -e "${BOLD}${CYAN}=== Models for this machine: ${GPU} ${VRAM}GB ===${NC}"
+        echo
+        echo -e "${BOLD}${BRIGHT_YELLOW}★ Default for this GPU${NC}"
+        echo -e "  ${BOLD}${BRIGHT_GREEN}1) ${rec}${NC}    ${BRIGHT_CYAN}${visible_desc[0]}${NC}"
+        echo -e "  ${YELLOW}$(recommend_note)${NC}"
+        echo -e "  ${BOLD}${BRIGHT_GREEN}Press Enter to install this one${NC}"
     else
-        echo -e "${BOLD}${CYAN}=== 开源模型（当前 ${GPU} ${VRAM}GB 放得下的）===${NC}"
-        echo -e "${YELLOW}$(recommend_note)${NC}"
-        echo -e "${BOLD}${BRIGHT_GREEN}直接回车就装 1)${NC}"
+        echo -e "${BOLD}${CYAN}=== 模型（这台机器实际是 ${GPU} ${VRAM}GB）===${NC}"
+        echo
+        echo -e "${BOLD}${BRIGHT_YELLOW}★ 这张卡的默认模型${NC}"
+        echo -e "  ${BOLD}${BRIGHT_GREEN}1) ${rec}${NC}    ${BRIGHT_CYAN}${visible_desc[0]}${NC}"
+        echo -e "  ${YELLOW}$(recommend_note)${NC}"
+        echo -e "  ${BOLD}${BRIGHT_GREEN}直接回车就装这个${NC}"
     fi
     echo
     for i in "${!visible_tags[@]}"; do
@@ -331,9 +341,13 @@ apply_session_line() {
     shape=$(printf '%s\n' "$line" | sed -n 's/.*Shape: \([^|]*\).*/\1/p')
     hw=$(printf '%s' "$hw" | awk '{$1=$1; print}')
     shape=$(printf '%s' "$shape" | awk '{$1=$1; print}')
+    GPU_KNOWN=0
+    if [[ -n "$hw" ]]; then
+        GPU_KNOWN=1
+    fi
     GPU=$(printf '%s' "$hw" | tr '[:lower:]' '[:upper:]')
     VRAM=$(gpu_vram "$GPU")
-    # 以这台机器实际的规格为准。--vram 仍可以在后面覆盖。
+    # 会话里已经写了显卡时，后面不再用 --vram 覆盖。
     HIGH_MEM=0
     if [[ "$shape" == *High-RAM* ]]; then
         HIGH_MEM=1
@@ -516,16 +530,19 @@ ensure_key
 mkdir -p "$CONFIG_DIR"
 pick_session
 
-if [[ -n "$GPU_ARG" && -z "${GPU:-}" ]]; then
-    GPU=$(printf '%s' "$GPU_ARG" | tr '[:lower:]' '[:upper:]')
-    VRAM=$(gpu_vram "$GPU")
-fi
-if [[ -n "$VRAM_ARG" ]]; then
-    VRAM=$VRAM_ARG
-fi
-if [[ -z "${GPU:-}" ]]; then
-    GPU=${GPU_ARG:-T4}
-    VRAM=$(gpu_vram "$GPU")
+# 会话行里已经有显卡时，以那张卡为准。不要用开机前猜的显存把默认模型盖掉。
+if [[ "${GPU_KNOWN:-0}" != 1 ]]; then
+    if [[ -n "$GPU_ARG" ]]; then
+        GPU=$(printf '%s' "$GPU_ARG" | tr '[:lower:]' '[:upper:]')
+        VRAM=$(gpu_vram "$GPU")
+    fi
+    if [[ -n "$VRAM_ARG" ]]; then
+        VRAM=$VRAM_ARG
+    fi
+    if [[ -z "${GPU:-}" ]]; then
+        GPU=${GPU_ARG:-T4}
+        VRAM=$(gpu_vram "$GPU")
+    fi
 fi
 if [[ -n "$CTX_ARG" ]]; then
     CTX=$CTX_ARG
@@ -535,8 +552,8 @@ else
     CTX=8192
 fi
 
-refresh_visible
 if [[ "$INSTALL_ALL" == 1 ]]; then
+    refresh_visible
     if [[ ${#visible_tags[@]} -eq 0 ]]; then
         if [[ "$UI_LANG" == "en" ]]; then
             err "No recommended model fits this machine"
@@ -547,16 +564,31 @@ if [[ "$INSTALL_ALL" == 1 ]]; then
     fi
     CHOSEN=("${visible_tags[@]}")
 elif [[ -n "$MODEL_ARG" ]]; then
+    refresh_visible
     parse_model_choice "$MODEL_ARG"
 elif [[ -t 0 ]]; then
     choose_models
 else
-    if [[ "$UI_LANG" == "en" ]]; then
-        err "Pass --model or --all when there is no terminal."
-    else
-        err "没有终端时请带上 --model 或 --all。"
+    refresh_visible
+    rec=$(recommend_tag)
+    promote_recommended "$rec"
+    if [[ ${#visible_tags[@]} -eq 0 ]]; then
+        if [[ "$UI_LANG" == "en" ]]; then
+            err "No recommended model fits this machine"
+        else
+            err "这台机器没有放得下的推荐模型"
+        fi
+        exit 1
     fi
-    exit 1
+    if [[ "${visible_tags[0]}" != "$rec" ]]; then
+        rec="${visible_tags[0]}"
+    fi
+    if [[ "$UI_LANG" == "en" ]]; then
+        info "No terminal. Installing the default for this ${GPU}: ${rec}"
+    else
+        info "没有终端，按这台 ${GPU} 的默认模型安装: ${rec}"
+    fi
+    parse_model_choice "$rec"
 fi
 
 if [[ "$UI_LANG" == "en" ]]; then
