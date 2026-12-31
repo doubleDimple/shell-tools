@@ -1,8 +1,52 @@
 # google-colab
 
-在本机一键开一台 Google Colab GPU，装好环境和选中的开源模型，并用它修改本机项目。
+在本机开一台 Google Colab GPU，装上 Ollama 和选中的开源模型。登录后自己聊天，或者用这台机器改本机项目里的代码。
 
-Colab 机器大约 24 小时会被回收，磁盘一起清空。机器还在就运行 `init.sh`，机器没了就重新运行 `setup.sh`。
+机器没有公网地址。大约 24 小时会被回收，磁盘一起清空。机器还在就运行 `init.sh`，机器没了就重新运行 `setup.sh`。空闲也按小时扣计算单元，不用就 `colab stop`。
+
+## 这台机器能做什么
+
+- 自己聊天。`colab ssh` 登录后运行 `chat`。
+- 改自己电脑上的代码。先退出 SSH，再在项目目录运行 `colab-code`。模型留在 Colab 上，本机只把 `127.0.0.1:11434` 转过来。
+- 按显存跑更大的开源模型。T4 适合 14B，A100 40GB 适合 Qwen3 32B。
+
+付费并且计算单元还有余额时，Colab 允许自己 SSH、自己使用界面。连接走 Colab 的登录通道，或者 SSH 转到你自己的电脑。
+
+## 不要拿它对外提供服务
+
+- 聊天页面留在自己这边。不要用 Tailscale Funnel、ngrok、Cloudflare Tunnel 把它公开到互联网。
+- 不要把这台机器交给别人用，也不要把它当成别人可以调用的 API。
+- 不要把它当成出口代理。
+- Tailscale 只适合加进你自己的私网，给自己的设备用。这套脚本不安装 Tailscale，也不开放公网端口。
+
+Colab 条款禁止文件托管、媒体分发，以及和交互式计算无关的 Web 服务，也禁止把 Colab 提供给第三方。付费账号同样要遵守。
+
+## 显卡、单价和适合的模型
+
+菜单里的单价是 2026-12 的测量值，H100 大约是 2026-07 的数。Google 会改价，以 `colab usage` 显示的 Usage rate 为准。下表按 1000 个计算单元估算，也就是 Ultra 5x 一个月的额度，并且假设机器一直开着。
+
+| 显卡 | 显存 | 单元/小时 | 1000 单元大约 | 默认模型 |
+| --- | --- | --- | --- | --- |
+| T4 | 16GB | 1.32 | 31 天 | `qwen3:14b`，中文和代码 |
+| L4 | 24GB | 2.73 | 15 天 | `gemma4:26b`。中文和代码改 `qwen3:14b` |
+| A100 | 40GB | 9.59 | 4 天 | `qwen3:32b`，大约 20GB |
+| A100 高内存 | 80GB | 13.10 | 3 天 | 仍推荐 `qwen3:32b`。70B 放得下，写中文代码还是 32B |
+| G4 | 96GB | 12.35 | 3 天 | `llama3.1:70b`。中文和代码可改 `qwen3:32b` |
+| H100 | 80GB | 约 18 | 2 天 | `llama3.1:70b`。中文和代码可改 `qwen3:32b` |
+
+40GB 及以上的上下文是 16384，更小的卡是 8192。`colab-code` 一次只加入正在改的文件。
+
+Qwen3 会再生成一个关掉推理的编程模型，避免思考文字混进代码。
+
+### A100
+
+标准版是 40GB，会话名 `a100`，大约 9.59 单元/小时。默认模型是 `qwen3:32b`。`llama3.1:70b` 要 80GB 高内存：
+
+```bash
+bash google-colab/setup.sh --gpu A100 --high-mem --model llama3.1:70b
+```
+
+命令行申请 L4、A100、G4、H100 可能申请不到。网页用的是另一条排队接口，这个脚本登不进去。申请失败时可以马上再试，或每 30 秒循环再试。这个账号第一次用 Colab 时，先用浏览器打开 <https://colab.research.google.com/> 同意服务条款。
 
 ## 一键安装
 
@@ -22,7 +66,9 @@ bash <(curl -fsSL https://raw.githubusercontent.com/doubleDimple/shell-tools/mas
 
 每次运行都会先选语言：`1` 中文，`2` English。也可以用 `--lang zh` 或 `--lang en` 跳过这一步。
 
-然后先选显卡。默认 T4。每一项标着每小时扣掉的计算单元，选 `0` 退出。Ultra 5x 大约 1000 个单元，T4 按 1.32 单元/小时大约能开满一个月。
+已经有机器时，先问连接、终止，还是新开。一台机器直接回车就是连接。`k` 终止一台，`a` 全部终止，终止前会再确认一次，因为磁盘会清空。`0` 退出。
+
+新开时先选显卡。每一项标着每小时扣掉的计算单元。选 A100 时还会问要不要 80GB 高内存。选 `0` 退出。
 
 机器开出来之后，再按这台机器的实际显卡列模型。第一项是这张卡的默认模型，直接回车就装它。可以多选、选全部，或者自己填任意 Ollama 标签。
 
@@ -32,10 +78,9 @@ bash <(curl -fsSL https://raw.githubusercontent.com/doubleDimple/shell-tools/mas
 bash google-colab/setup.sh --gpu T4 --model qwen3:14b
 bash google-colab/setup.sh --gpu T4 --model qwen3:14b,qwen2.5-coder:14b
 bash google-colab/setup.sh --gpu T4 --all
+bash google-colab/setup.sh --gpu A100 --model qwen3:32b
 bash google-colab/setup.sh --gpu A100 --high-mem --model llama3.1:70b
 ```
-
-Qwen3 会再生成一个关掉推理的编程模型，避免思考文字混进代码。
 
 ## 已经登录到机器里
 
@@ -53,7 +98,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/doubleDimple/shell-tools/mas
 
 ```bash
 bash google-colab/init.sh
-bash google-colab/init.sh --session l4 --model qwen3:14b
+bash google-colab/init.sh --session a100 --model qwen3:32b
 ```
 
 没有开着的机器时，它会提示先开机。有多台时，优先用其中那台 GPU。
@@ -67,7 +112,11 @@ cd 你的项目
 colab-code
 ```
 
-进去后用 `/add 文件` 加入要改的文件。脚本不会自动 git commit。上下文在 T4 上是 8192，一次只加正在改的文件。
+1. 在 Mac 上进入项目目录，不要在虚拟机里 `cd`。
+2. 运行 `colab-code`。只改一个文件就写 `colab-code src/main.py`。
+3. 用中文或英文说明要改什么。它会直接改这个目录里的文件。
+4. 输入 `/undo` 撤销上一次修改，输入 `/exit` 退出。脚本不会自动 git commit。
+5. 进去后用 `/add 文件` 加入要改的文件。上下文有限，一次只加正在改的文件。
 
 只把端口转到本机，给别的编辑器用：
 
@@ -75,19 +124,27 @@ colab-code
 colab-code --tunnel
 ```
 
-接口是 `http://127.0.0.1:11434/v1`。
+接口是 `http://127.0.0.1:11434/v1`。这个窗口不要关。模型名是安装时生成的编程模型，例如 `qwen3-32b-code`。
 
-## 登录机器
-
-```bash
-colab ssh -s t4
-bash <(curl -fsSL https://raw.githubusercontent.com/doubleDimple/shell-tools/master/google-colab/remote-init.sh)
-chat
-speedtest
-```
+## 常用命令
 
 会话名就是显卡小写：`t4`、`l4`、`a100`、`g4`、`h100`。
 
+```bash
+colab ssh -s a100
+chat
+speedtest
+colab sessions
+colab usage
+colab stop -s a100
+```
+
+`chat` 和 `speedtest` 要先登录机器。`colab stop` 会停止这台机器的扣费。
+
 ## 限制
 
-机器没有公网入口。Docker 装得上包，但容器里没有 systemd，也没有改 iptables 的权限，守护进程起不来。不要把这台机器公布到公网。
+- 单次会话大约 24 小时。到点机器回收，系统和模型都要重装。权重和结果要另存，不要只放在机器磁盘上。
+- 机器开着就扣单元，空着也扣。A100 40GB 按 9.59 单元/小时，1000 单元大约 4 天。
+- 显卡不保证分到。余额够也可能暂时申请不到大卡。
+- Ollama 只监听 `127.0.0.1:11434`。同时只能有一条 `colab ssh`，`colab-code` 占用这条连接时，交互式 SSH 会返回 HTTP 429。
+- 容器里没有 systemd，也没有改 iptables 的权限。Docker 的包可以装上，守护进程起不来。

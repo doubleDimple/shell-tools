@@ -83,7 +83,11 @@ bash <(curl -fsSL https://raw.githubusercontent.com/doubleDimple/shell-tools/mas
 
 ## google-colab · 一键开 Colab GPU 并改本地项目
 
-选择显卡和开源模型，在 Colab 上装好 Ollama。没有 `colab` 命令会自动安装，没登录会走 Colab 自己的授权。本机用 `colab-code` 把模型接到当前项目。
+选择显卡和开源模型，在 Colab 上装好 Ollama。没有 `colab` 命令会自动安装，没登录会走 Colab 自己的授权。登录后运行 `chat` 自己对话；退出 SSH 后，在本机项目目录运行 `colab-code` 改代码。
+
+这台机器只给自己用。它没有公网地址，不要把聊天页面公开到互联网，也不要交给别人调用。会话大约 24 小时回收，磁盘清空，空闲也按小时扣计算单元。
+
+显卡和默认模型：T4 16GB 用 `qwen3:14b`（约 1.32 单元/小时，1000 单元大约能开一个月）。A100 标准版 40GB 用 `qwen3:32b`（约 9.59 单元/小时，1000 单元大约 4 天）。70B 要 A100 高内存 80GB。单价以 `colab usage` 为准。
 
 ```bash
 bash google-colab/setup.sh
