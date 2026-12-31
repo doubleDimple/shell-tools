@@ -124,7 +124,7 @@ if [[ "${1:-}" == "--daemon" ]]; then
     DAEMON=1
 fi
 
-echo "Hermes 使用模型 ${MODEL}，上下文 64000。32B 在 40GB 上可能放不下，放不下就改用 qwen3:14b。"
+echo "Hermes 装在这台 GPU 上，使用这里的模型 ${MODEL}。上下文 64000。32B 在 40GB 上可能放不下，放不下就改用 qwen3:14b。"
 echo "谁知道这个机器人用户名，谁都能让它在这台虚拟机上执行命令。"
 
 if [[ "$DAEMON" == 1 ]]; then

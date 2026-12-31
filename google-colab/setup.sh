@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 一个入口。自己判断是在 Colab GPU 上，还是在外面的电脑上，然后打开配置界面。
-# 方向键选择，回车确认。快速配置只问模型和聊天机器人。机器人只把消息转给模型。
+# 方向键选择，回车确认。快速配置直接安装 Hermes。智能体用这台 GPU 上的模型。
 # 会话大约 24 小时会被回收，之后重新运行本脚本即可。
 #
 # 用法:
@@ -1424,10 +1424,10 @@ pick_wizard_model() {
     done
     if [[ "$UI_LANG" == "en" ]]; then
         labels+=("Back")
-        desc=$'Enter uses the highlighted model.\nThe bot only forwards messages to this model.'
+        desc=$'Enter uses the highlighted model.\nHermes on this GPU uses this model.'
     else
         labels+=("返回")
-        desc=$'回车就是高亮的那个。\n机器人只把消息转给这个模型。'
+        desc=$'回车就是高亮的那个。\n这台 GPU 上的 Hermes 用这个模型。'
     fi
     sel=$(wizard_choose "模型" "$desc" "${labels[@]}")
     if [[ ! "$sel" =~ ^[0-9]+$ ]]; then
@@ -1485,37 +1485,37 @@ wizard_pick_session() {
     WIZARD_SESSION=1
 }
 
-chat_quick_local() {
+hermes_quick_local() {
     WIZARD_MODEL=""
     pick_wizard_model local || return 1
-    install_bot_local
+    install_hermes_local
 }
 
-chat_quick_remote() {
+hermes_quick_remote() {
     WIZARD_MODEL=""
     WIZARD_SESSION=0
     wizard_pick_session || return 1
     pick_wizard_model remote || return 1
-    install_bot_remote
+    install_hermes_remote
 }
 
-chat_wizard_local() {
+hermes_wizard_local() {
     local sel desc
     while true; do
         if [[ "$UI_LANG" == "en" ]]; then
-            desc=$'This script is on the Colab GPU.\nThe bot only forwards chat to the local model.\nTelegram needs only the bot token. Personal WeChat is not connected.'
-            sel=$(wizard_choose "How should the chat bot be set up?" "$desc" \
-                "Quick setup — model and chat bot (recommended)" \
+            desc=$'This script is on the Colab GPU.\nHermes is installed here and uses the model on this GPU.\nTelegram needs only the bot token. Personal WeChat is not connected.'
+            sel=$(wizard_choose "How should Hermes be installed?" "$desc" \
+                "Quick setup — model and Hermes (recommended)" \
                 "Quit")
         else
-            desc=$'当前在 Colab GPU 上。\n机器人只把消息转给这台机器上的模型。\nTelegram 只填 token。个人微信不接入。'
-            sel=$(wizard_choose "怎样配置聊天机器人？" "$desc" \
-                "快速配置 — 模型 + 聊天机器人（推荐）" \
+            desc=$'当前在 Colab GPU 上。\nHermes 装在这台机器上，用这里的模型。\nTelegram 只填 token。个人微信不接入。'
+            sel=$(wizard_choose "怎样安装 Hermes？" "$desc" \
+                "快速配置 — 模型 + Hermes（推荐）" \
                 "退出")
         fi
         case "$sel" in
             0)
-                if chat_quick_local; then
+                if hermes_quick_local; then
                     exit 0
                 fi
                 wizard_pause
@@ -1525,7 +1525,7 @@ chat_wizard_local() {
     done
 }
 
-chat_wizard_outside() {
+hermes_wizard_outside() {
     local sel desc has_vm=0
     load_session_lines
     if [[ ${#SESS_NAMES[@]} -gt 0 ]]; then
@@ -1533,32 +1533,32 @@ chat_wizard_outside() {
     fi
     while true; do
         if [[ "$UI_LANG" == "en" ]]; then
-            desc=$'This is an outside computer. The GPU stays on Colab.\nThe bot only forwards chat to the model on that GPU.\nTelegram needs only the bot token. Personal WeChat is not connected.'
+            desc=$'This is an outside computer. The GPU stays on Colab.\nHermes is installed on that GPU and uses the model there.\nTelegram needs only the bot token. Personal WeChat is not connected.'
             if [[ "$has_vm" == 1 ]]; then
-                sel=$(wizard_choose "How should the chat bot be set up?" "$desc" \
-                    "Quick setup — model and chat bot (recommended)" \
+                sel=$(wizard_choose "How should Hermes be installed?" "$desc" \
+                    "Quick setup — model and Hermes (recommended)" \
                     "Open a GPU and install models" \
                     "Quit")
             else
-                sel=$(wizard_choose "How should the chat bot be set up?" "$desc" \
+                sel=$(wizard_choose "How should Hermes be installed?" "$desc" \
                     "Open a GPU and install models" \
                     "Quit")
             fi
         else
-            desc=$'当前在外部电脑上。GPU 在 Colab 里。\n机器人只把消息转给那台机器上的模型。\nTelegram 只填 token。个人微信不接入。'
+            desc=$'当前在外部电脑上。GPU 在 Colab 里。\nHermes 装到那台 GPU 上，用那台机器上的模型。\nTelegram 只填 token。个人微信不接入。'
             if [[ "$has_vm" == 1 ]]; then
-                sel=$(wizard_choose "怎样配置聊天机器人？" "$desc" \
-                    "快速配置 — 模型 + 聊天机器人（推荐）" \
+                sel=$(wizard_choose "怎样安装 Hermes？" "$desc" \
+                    "快速配置 — 模型 + Hermes（推荐）" \
                     "开机并安装模型" \
                     "退出")
             else
-                sel=$(wizard_choose "怎样配置聊天机器人？" "$desc" \
+                sel=$(wizard_choose "怎样安装 Hermes？" "$desc" \
                     "开机并安装模型" \
                     "退出")
             fi
         fi
         if [[ "$has_vm" == 1 && "$sel" == 0 ]]; then
-            if chat_quick_remote; then
+            if hermes_quick_remote; then
                 exit 0
             fi
             wizard_pause
@@ -1579,7 +1579,7 @@ chat_wizard_outside() {
 run_on_gpu() {
     local args=()
     if [[ -t 0 && "$GPU_SET" == 0 && -z "$MODEL_ARG" && "$INSTALL_ALL" == 0 ]]; then
-        chat_wizard_local
+        hermes_wizard_local
         exit 0
     fi
     require_sibling remote-init.sh
@@ -1605,7 +1605,7 @@ fi
 
 if [[ -t 0 && "$GPU_SET" == 0 && -z "$MODEL_ARG" && "$INSTALL_ALL" == 0 ]]; then
     prepare_colab
-    chat_wizard_outside
+    hermes_wizard_outside
 fi
 
 if [[ -t 0 && "$LANG_SET" == 0 ]]; then
