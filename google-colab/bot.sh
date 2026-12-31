@@ -59,6 +59,12 @@ if [[ "${1:-}" == "--daemon" ]]; then
     DAEMON=1
 fi
 
+if [[ -f /var/run/hermes-gateway.pid ]] && kill -0 "$(cat /var/run/hermes-gateway.pid)" >/dev/null 2>&1; then
+    echo "停掉正在运行的 Hermes，避免和这个机器人同时占用同一个 Telegram token。"
+    kill "$(cat /var/run/hermes-gateway.pid)" >/dev/null 2>&1 || true
+    rm -f /var/run/hermes-gateway.pid
+fi
+
 if [[ "$DAEMON" == 1 ]]; then
     if [[ -f "$PID_FILE" ]] && kill -0 "$(cat "$PID_FILE")" >/dev/null 2>&1; then
         echo "机器人已在运行，pid $(cat "$PID_FILE")。日志在 $LOG" >&2

@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# 一键准备 Colab GPU：开机会话、安装环境、按菜单下载开源模型，并装好本地改代码的工具。
+# 一个入口。自己判断是在 Colab GPU 上，还是在外面的电脑上，然后给出面板。
+# GPU 上：装模型、装 Hermes、装简单聊天机器人，或进入 chat。
+# 外面的电脑上：开机并装模型、给已有机器装模型或机器人、改本地代码、看余额、终止。
 # 会话大约 24 小时会被回收，之后重新运行本脚本即可。
 #
 # 用法:
@@ -29,21 +31,21 @@ if [[ -z "$DIR" || ! -f "$DIR/lib.sh" ]]; then
     DIR="${HOME}/.config/google-colab/src"
     mkdir -p "$DIR"
     BASE="https://raw.githubusercontent.com/doubleDimple/shell-tools/master/google-colab"
-    for f in lib.sh setup.sh init.sh remote-init.sh code.sh alloc.py README.md; do
+    for f in lib.sh setup.sh init.sh remote-init.sh code.sh alloc.py bot.sh hermes.sh bot.py README.md; do
         curl -fsSL -o "$DIR/$f" "$BASE/$f"
     done
-    chmod 755 "$DIR/setup.sh" "$DIR/init.sh" "$DIR/code.sh" "$DIR/remote-init.sh" "$DIR/alloc.py"
+    chmod 755 "$DIR/setup.sh" "$DIR/init.sh" "$DIR/code.sh" "$DIR/remote-init.sh" "$DIR/alloc.py" "$DIR/bot.sh" "$DIR/hermes.sh"
     exec bash "$DIR/setup.sh" "$@"
 fi
 # 安装要跑很久。若这时改了正在执行的脚本，bash 会读到半截引号然后报 unexpected EOF。
 # 先复制到临时目录再执行，后面的修改不影响这一次。
 if [[ -z "${COLAB_SETUP_SNAPSHOT:-}" ]]; then
     snap=$(mktemp -d "${TMPDIR:-/tmp}/google-colab-setup.XXXXXX")
-    cp "$DIR/lib.sh" "$DIR/setup.sh" "$DIR/init.sh" "$DIR/remote-init.sh" "$DIR/code.sh" "$DIR/alloc.py" "$snap/"
+    cp "$DIR/lib.sh" "$DIR/setup.sh" "$DIR/init.sh" "$DIR/remote-init.sh" "$DIR/code.sh" "$DIR/alloc.py" "$DIR/bot.sh" "$DIR/hermes.sh" "$DIR/bot.py" "$snap/"
     if [[ -f "$DIR/README.md" ]]; then
         cp "$DIR/README.md" "$snap/"
     fi
-    chmod 755 "$snap/setup.sh" "$snap/init.sh" "$snap/code.sh" "$snap/remote-init.sh" "$snap/alloc.py"
+    chmod 755 "$snap/setup.sh" "$snap/init.sh" "$snap/code.sh" "$snap/remote-init.sh" "$snap/alloc.py" "$snap/bot.sh" "$snap/hermes.sh"
     export COLAB_SETUP_SNAPSHOT=1
     exec bash "$snap/setup.sh" "$@"
 fi
@@ -62,10 +64,12 @@ usage() {
 用法: bash setup.sh [--lang zh|en] [--gpu T4|L4|A100|G4|H100] [--high-mem] [--model 标签] [--all]
 Usage: bash setup.sh [--lang zh|en] [--gpu T4|L4|A100|G4|H100] [--high-mem] [--model tag] [--all]
 
-不带参数时会先选语言，再选显卡。机器开出来后，再按实际显卡选模型。
-With no arguments it asks for a language, then a GPU. After the VM is up, it asks for a model using that GPU.
---model 可以写多个，用逗号分隔，例如 qwen3:14b,qwen2.5-coder:14b。写了就不再询问。
---model accepts several tags separated by commas. Passing it skips the menu.
+不带参数时先判断环境，再显示面板。在 GPU 上选装模型或聊天机器人；在外面的电脑上还可以开机。
+With no arguments it detects where it is running, then shows a panel.
+--gpu、--model、--all 会跳过面板，按参数直接安装。
+--gpu, --model, and --all skip the panel and install from the arguments.
+--model 可以写多个，用逗号分隔，例如 qwen3:14b,qwen2.5-coder:14b。
+--model accepts several tags separated by commas.
 --all 安装当前这台机器放得下的全部模型。
 --all installs every model that fits on the machine that was actually opened.
 EOF
@@ -547,6 +551,759 @@ CHAT_MODEL=$(printf '%q' "$CHAT_MODEL")
 CODE_MODEL=$(printf '%q' "$CODE_MODEL")
 EOF
 }
+
+# Linux 上的 Colab 虚拟机有 /content。再加显卡或 Colab 自己的标记，避免把普通 Linux 当成 GPU。
+on_gpu_vm() {
+    [[ "$(uname -s)" == "Linux" ]] || return 1
+    [[ -d /content ]] || return 1
+    [[ -e /dev/nvidia0 || -n "${COLAB_RELEASE_TAG:-}" || -d /usr/lib64-nvidia ]]
+}
+
+show_menu_box() {
+    python3 - "$@" <<'PY'
+import sys
+title = sys.argv[1]
+rows = [("title", "  " + title), ("rule", "")]
+for line in sys.argv[2:]:
+    if line == "-":
+        rows.append(("gap", ""))
+    elif line.startswith("!"):
+        rows.append(("warn", "  " + line[1:]))
+    elif line[:1].isdigit():
+        rows.append(("cmd", "  " + line))
+    else:
+        rows.append(("text", "  " + line))
+
+def dw(text):
+    return sum(2 if ord(ch) > 0x2E80 else 1 for ch in text)
+
+inner = max([dw(text) for _, text in rows] + [42])
+green = "\033[1;92m"
+yellow = "\033[1;93m"
+cyan = "\033[1;96m"
+dim = "\033[2m"
+off = "\033[0m"
+
+def pad(text):
+    return text + " " * (inner - dw(text))
+
+bar = "─" * inner
+print(f"{green}┌{bar}┐{off}")
+for kind, text in rows:
+    if kind == "rule":
+        print(f"{green}├{bar}┤{off}")
+        continue
+    if kind == "gap":
+        print(f"{green}│{off}{' ' * inner}{green}│{off}")
+        continue
+    color = {"title": green, "warn": yellow, "cmd": cyan, "text": dim}.get(kind, "")
+    print(f"{green}│{off}{color}{pad(text)}{off}{green}│{off}")
+print(f"{green}└{bar}┘{off}")
+PY
+}
+
+require_sibling() {
+    local name="$1"
+    if [[ -f "$DIR/$name" ]]; then
+        return 0
+    fi
+    if [[ "$UI_LANG" == "en" ]]; then
+        err "Missing ${DIR}/${name}"
+    else
+        err "找不到 ${DIR}/${name}"
+    fi
+    return 1
+}
+
+write_env_template() {
+    local file="$1"
+    cat >"$file" <<'EOF'
+# Telegram 只填 TG_BOT_TOKEN 就能私聊。TG_ALLOWED_IDS 留空则谁私聊都回复。
+# 企业微信必须填 BotID 和 Secret。WECOM_ALLOWED_IDS 留空时只回 userid，不调用模型。
+# 不要把这个文件提交到仓库。
+OLLAMA_MODEL=
+TG_BOT_TOKEN=
+TG_ALLOWED_IDS=
+WECOM_BOT_ID=
+WECOM_BOT_SECRET=
+WECOM_ALLOWED_IDS=
+EOF
+    chmod 600 "$file"
+}
+
+env_file_ok() {
+    python3 - "$1" <<'PY'
+import sys
+try:
+    text = open(sys.argv[1], encoding="utf-8").read()
+except FileNotFoundError:
+    raise SystemExit(1)
+raise SystemExit(0 if "TG_BOT_TOKEN=" in text else 1)
+PY
+}
+
+env_key_set() {
+    python3 - "$1" "$2" <<'PY'
+import sys
+path, key = sys.argv[1], sys.argv[2]
+try:
+    lines = open(path, encoding="utf-8").read().splitlines()
+except FileNotFoundError:
+    raise SystemExit(1)
+prefix = key + "="
+for line in lines:
+    if line.startswith(prefix) and line[len(prefix):].strip():
+        raise SystemExit(0)
+raise SystemExit(1)
+PY
+}
+
+update_env_file() {
+    local file="$1" updates="" key value
+    shift
+    while [[ $# -ge 2 ]]; do
+        key="$1"
+        value="$2"
+        updates+="${key}=${value}"$'\n'
+        shift 2
+    done
+    COLAB_ENV_UPDATES="$updates" python3 - "$file" <<'PY'
+import os
+import sys
+path = sys.argv[1]
+updates = {}
+for line in os.environ.get("COLAB_ENV_UPDATES", "").splitlines():
+    if "=" not in line:
+        continue
+    key, value = line.split("=", 1)
+    if key:
+        updates[key] = value
+try:
+    with open(path, encoding="utf-8") as handle:
+        existing = handle.read().splitlines()
+except FileNotFoundError:
+    existing = []
+seen = set()
+out = []
+for line in existing:
+    stripped = line.lstrip()
+    if not stripped or stripped.startswith("#") or "=" not in line:
+        out.append(line)
+        continue
+    key = line.split("=", 1)[0]
+    if key in updates:
+        out.append(key + "=" + updates[key])
+        seen.add(key)
+    else:
+        out.append(line)
+for key, value in updates.items():
+    if key not in seen:
+        out.append(key + "=" + value)
+with open(path, "w", encoding="utf-8") as handle:
+    handle.write("\n".join(out) + "\n")
+os.chmod(path, 0o600)
+PY
+}
+
+prompt_secret() {
+    local __name="$1" __prompt="$2" __value
+    if [[ "$UI_LANG" == "en" ]]; then
+        read -r -s -p "${__prompt} (input hidden): " __value
+    else
+        read -r -s -p "${__prompt}（输入不显示）: " __value
+    fi
+    printf '\n'
+    printf -v "$__name" '%s' "$__value"
+}
+
+say_hermes_warning() {
+    if [[ "$UI_LANG" == "en" ]]; then
+        echo "Anyone who knows this bot username can make it run commands on the VM."
+        echo "A 32B model with context 64000 may not fit in 40GB. Use qwen3:14b if it does not."
+        echo "Do not let the simple bot use the same token at the same time."
+    else
+        echo "谁知道这个机器人用户名，谁都能让它在这台虚拟机上执行命令。"
+        echo "32B 配 64000 上下文，在 40GB 上可能放不下。放不下就改用 qwen3:14b。"
+        echo "不要和简单聊天机器人同时占用同一个 token。"
+    fi
+}
+
+# 返回 0 表示写入了新 token，2 表示原来就有，1 表示取消。
+ask_hermes_token() {
+    local file="$1" token
+    if env_key_set "$file" TG_BOT_TOKEN; then
+        if [[ "$UI_LANG" == "en" ]]; then
+            info "A Telegram token is already in the config."
+        else
+            info "配置里已经有 Telegram token。"
+        fi
+        return 2
+    fi
+    say_hermes_warning
+    prompt_secret token "TG_BOT_TOKEN"
+    if [[ -z "$token" ]]; then
+        if [[ "$UI_LANG" == "en" ]]; then
+            err "The token is empty."
+        else
+            err "token 是空的。"
+        fi
+        return 1
+    fi
+    update_env_file "$file" TG_BOT_TOKEN "$token"
+}
+
+# 返回 0 表示写入了新凭据，2 表示用现有配置，1 表示取消。
+ask_simple_bot_secrets() {
+    local file="$1" choice="" token bot_id bot_secret ids usable=0
+    if env_key_set "$file" TG_BOT_TOKEN; then
+        usable=1
+        if [[ "$UI_LANG" == "en" ]]; then
+            info "A Telegram token is already in the config."
+        else
+            info "配置里已经有 Telegram token。"
+        fi
+    fi
+    if env_key_set "$file" WECOM_BOT_ID && env_key_set "$file" WECOM_BOT_SECRET; then
+        usable=1
+        if [[ "$UI_LANG" == "en" ]]; then
+            info "WeCom credentials are already in the config."
+        else
+            info "配置里已经有企业微信凭据。"
+        fi
+    fi
+    if [[ "$UI_LANG" == "en" ]]; then
+        echo "The simple bot only forwards chat. It does not run commands."
+        echo "Personal WeChat is not connected. An empty WeCom allowlist only returns the userid."
+        echo "  1) Telegram"
+        echo "  2) WeCom"
+        echo "  3) Both"
+        if [[ "$usable" == 1 ]]; then
+            read -r -p "Choose, or press Enter to keep the current config: " choice
+            if [[ -z "$choice" ]]; then
+                return 2
+            fi
+        else
+            choice=$(ask "Choose")
+        fi
+    else
+        echo "简单聊天机器人只把消息转给模型，不在机器上执行命令。"
+        echo "个人微信不接入。企业微信允许名单留空时，只回 userid，不调用模型。"
+        echo "  1) Telegram"
+        echo "  2) 企业微信"
+        echo "  3) 两个都填"
+        if [[ "$usable" == 1 ]]; then
+            read -r -p "选择，直接回车就用现有配置安装: " choice
+            if [[ -z "$choice" ]]; then
+                return 2
+            fi
+        else
+            choice=$(ask "选择")
+        fi
+    fi
+    case "$choice" in
+        0|q|Q) return 1 ;;
+        1|2|3) ;;
+        *)
+            if [[ "$UI_LANG" == "en" ]]; then
+                err "No such option: ${choice}"
+            else
+                err "没有这个选项: ${choice}"
+            fi
+            return 1
+            ;;
+    esac
+    if [[ "$choice" == "1" || "$choice" == "3" ]]; then
+        prompt_secret token "TG_BOT_TOKEN"
+        if [[ -z "$token" ]]; then
+            if [[ "$UI_LANG" == "en" ]]; then
+                err "The token is empty."
+            else
+                err "token 是空的。"
+            fi
+            return 1
+        fi
+        update_env_file "$file" TG_BOT_TOKEN "$token"
+        unset token
+    fi
+    if [[ "$choice" == "2" || "$choice" == "3" ]]; then
+        prompt_secret bot_id "WECOM_BOT_ID"
+        prompt_secret bot_secret "WECOM_BOT_SECRET"
+        if [[ -z "$bot_id" || -z "$bot_secret" ]]; then
+            unset bot_id bot_secret
+            if [[ "$UI_LANG" == "en" ]]; then
+                err "The WeCom Bot ID or Secret is empty."
+            else
+                err "企业微信 BotID 或 Secret 是空的。"
+            fi
+            return 1
+        fi
+        if [[ "$UI_LANG" == "en" ]]; then
+            read -r -p "Allowed WeCom userids, comma-separated. Enter replies with the userid only: " ids
+        else
+            read -r -p "允许的企业微信 userid，逗号分隔。直接回车则先只回 userid: " ids
+        fi
+        update_env_file "$file" WECOM_BOT_ID "$bot_id" WECOM_BOT_SECRET "$bot_secret" WECOM_ALLOWED_IDS "$ids"
+        unset bot_id bot_secret ids
+    fi
+}
+
+colab_upload_quiet() {
+    local session="$1" src="$2" dest="$3" log
+    log=$(mktemp)
+    if ! "$COLAB_BIN" upload -s "$session" "$src" "$dest" >"$log" 2>&1; then
+        cat "$log" >&2
+        rm -f "$log"
+        return 1
+    fi
+    rm -f "$log"
+}
+
+# 下载虚拟机上的配置。没有文件时在本地写一份空模板，并把 changed 设为 1。
+fetch_remote_env() {
+    local session="$1" file="$2"
+    REMOTE_ENV_CHANGED=0
+    if "$COLAB_BIN" download -s "$session" /root/colab-bot.env "$file" >/dev/null 2>&1 && env_file_ok "$file"; then
+        chmod 600 "$file"
+        return 0
+    fi
+    write_env_template "$file"
+    REMOTE_ENV_CHANGED=1
+}
+
+push_remote_env() {
+    local session="$1" file="$2"
+    if [[ "$REMOTE_ENV_CHANGED" != 1 ]]; then
+        rm -f "$file"
+        return 0
+    fi
+    if [[ "$UI_LANG" == "en" ]]; then
+        info "Uploading the bot config"
+    else
+        info "上传机器人配置"
+    fi
+    if ! colab_upload_quiet "$session" "$file" /root/colab-bot.env; then
+        rm -f "$file"
+        if [[ "$UI_LANG" == "en" ]]; then
+            err "Could not upload the bot config"
+        else
+            err "机器人配置上传失败"
+        fi
+        return 1
+    fi
+    rm -f "$file"
+    printf '%s\n' '!chmod 600 /root/colab-bot.env' | "$COLAB_BIN" exec -s "$session" --timeout 60
+}
+
+choose_running_session() {
+    local i choice n=0 indexes=()
+    load_session_lines
+    for i in "${!SESS_NAMES[@]}"; do
+        if [[ "${SESS_SSH[$i]}" == 1 ]]; then
+            indexes+=("$i")
+        fi
+    done
+    if [[ ${#indexes[@]} -eq 0 ]]; then
+        if [[ "$UI_LANG" == "en" ]]; then
+            err "No VM can be logged into. Open one first."
+        else
+            err "现在没有可以登录的机器。先开机并安装模型。"
+        fi
+        return 1
+    fi
+    if [[ ${#indexes[@]} -eq 1 ]]; then
+        apply_session_line "${SESS_LINES[${indexes[0]}]}"
+        return 0
+    fi
+    echo
+    if [[ "$UI_LANG" == "en" ]]; then
+        echo "=== Running VMs ==="
+    else
+        echo "=== 正在运行的机器 ==="
+    fi
+    for i in "${indexes[@]}"; do
+        n=$((n + 1))
+        echo "  ${n}) ${SESS_LABELS[$i]}"
+        echo "      ${SESS_LINES[$i]}"
+    done
+    if [[ "$UI_LANG" == "en" ]]; then
+        echo "  0) Back"
+        choice=$(ask "Which VM")
+    else
+        echo "  0) 返回"
+        choice=$(ask "哪一台")
+    fi
+    if [[ "$choice" == "0" || "$choice" == "q" || "$choice" == "Q" ]]; then
+        return 1
+    fi
+    if [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= ${#indexes[@]} )); then
+        apply_session_line "${SESS_LINES[${indexes[$((choice - 1))]}]}"
+        return 0
+    fi
+    for i in "${indexes[@]}"; do
+        if [[ "${SESS_NAMES[$i]}" == "$choice" ]]; then
+            apply_session_line "${SESS_LINES[$i]}"
+            return 0
+        fi
+    done
+    if [[ "$UI_LANG" == "en" ]]; then
+        err "No such VM: ${choice}"
+    else
+        err "没有这台机器: ${choice}"
+    fi
+    return 1
+}
+
+install_hermes_local() {
+    local status=0
+    require_sibling hermes.sh || return 1
+    if [[ ! -w /root ]]; then
+        if [[ "$UI_LANG" == "en" ]]; then
+            err "root is required to write /root/colab-bot.env"
+        else
+            err "需要 root 才能写 /root/colab-bot.env"
+        fi
+        return 1
+    fi
+    if [[ ! -f /root/colab-bot.env ]]; then
+        write_env_template /root/colab-bot.env
+    fi
+    chmod 600 /root/colab-bot.env
+    ask_hermes_token /root/colab-bot.env || status=$?
+    if [[ "$status" != 0 && "$status" != 2 ]]; then
+        return 1
+    fi
+    if [[ "$UI_LANG" == "en" ]]; then
+        info "Installing Hermes. This takes a few minutes."
+    else
+        info "开始安装 Hermes。这一步要几分钟。"
+    fi
+    bash "$DIR/hermes.sh" --daemon
+}
+
+install_bot_local() {
+    local status=0
+    require_sibling bot.sh || return 1
+    require_sibling bot.py || return 1
+    if [[ ! -w /root ]]; then
+        if [[ "$UI_LANG" == "en" ]]; then
+            err "root is required to write /root/colab-bot.env"
+        else
+            err "需要 root 才能写 /root/colab-bot.env"
+        fi
+        return 1
+    fi
+    if [[ ! -f /root/colab-bot.env ]]; then
+        write_env_template /root/colab-bot.env
+    fi
+    chmod 600 /root/colab-bot.env
+    ask_simple_bot_secrets /root/colab-bot.env || status=$?
+    if [[ "$status" != 0 && "$status" != 2 ]]; then
+        return 1
+    fi
+    if [[ "$UI_LANG" == "en" ]]; then
+        info "Starting the simple bot."
+    else
+        info "开始安装简单聊天机器人。"
+    fi
+    bash "$DIR/bot.sh" --daemon
+}
+
+enter_chat_local() {
+    if [[ -x /usr/local/bin/chat ]]; then
+        exec /usr/local/bin/chat
+    fi
+    if [[ "$UI_LANG" == "en" ]]; then
+        err "chat is not installed yet. Install a model first."
+    else
+        err "还没有 chat。先安装模型。"
+    fi
+    return 1
+}
+
+install_models_remote() {
+    choose_running_session || return 0
+    bash "$DIR/init.sh" --session "$SESSION" --lang "$UI_LANG" || true
+}
+
+install_hermes_remote() {
+    local tmp status=0
+    choose_running_session || return 0
+    require_sibling hermes.sh || return 0
+    tmp=$(mktemp)
+    chmod 600 "$tmp"
+    fetch_remote_env "$SESSION" "$tmp"
+    ask_hermes_token "$tmp" || status=$?
+    if [[ "$status" != 0 && "$status" != 2 ]]; then
+        rm -f "$tmp"
+        return 0
+    fi
+    if [[ "$status" == 0 ]]; then
+        REMOTE_ENV_CHANGED=1
+    fi
+    push_remote_env "$SESSION" "$tmp" || return 0
+    if [[ "$UI_LANG" == "en" ]]; then
+        info "Uploading Hermes"
+    else
+        info "上传 Hermes"
+    fi
+    if ! colab_upload_quiet "$SESSION" "$DIR/hermes.sh" /tmp/hermes.sh; then
+        if [[ "$UI_LANG" == "en" ]]; then
+            err "Could not upload Hermes"
+        else
+            err "Hermes 上传失败"
+        fi
+        return 0
+    fi
+    if [[ "$UI_LANG" == "en" ]]; then
+        info "Installing Hermes on ${SESSION}. This takes a few minutes."
+    else
+        info "在 ${SESSION} 上安装 Hermes。这一步要几分钟。"
+    fi
+    printf '%s\n' '!bash /tmp/hermes.sh --daemon' | "$COLAB_BIN" exec -s "$SESSION" --timeout 0
+}
+
+install_bot_remote() {
+    local tmp status=0
+    choose_running_session || return 0
+    require_sibling bot.sh || return 0
+    require_sibling bot.py || return 0
+    tmp=$(mktemp)
+    chmod 600 "$tmp"
+    fetch_remote_env "$SESSION" "$tmp"
+    ask_simple_bot_secrets "$tmp" || status=$?
+    if [[ "$status" != 0 && "$status" != 2 ]]; then
+        rm -f "$tmp"
+        return 0
+    fi
+    if [[ "$status" == 0 ]]; then
+        REMOTE_ENV_CHANGED=1
+    fi
+    push_remote_env "$SESSION" "$tmp" || return 0
+    if [[ "$UI_LANG" == "en" ]]; then
+        info "Uploading the simple bot"
+    else
+        info "上传简单聊天机器人"
+    fi
+    if ! colab_upload_quiet "$SESSION" "$DIR/bot.sh" /tmp/bot.sh \
+        || ! colab_upload_quiet "$SESSION" "$DIR/bot.py" /tmp/bot.py; then
+        if [[ "$UI_LANG" == "en" ]]; then
+            err "Could not upload the simple bot"
+        else
+            err "简单聊天机器人上传失败"
+        fi
+        return 0
+    fi
+    if [[ "$UI_LANG" == "en" ]]; then
+        info "Starting the simple bot on ${SESSION}."
+    else
+        info "在 ${SESSION} 上安装简单聊天机器人。"
+    fi
+    printf '%s\n' '!bash /tmp/bot.sh --daemon' | "$COLAB_BIN" exec -s "$SESSION" --timeout 0
+}
+
+edit_local_code() {
+    local proj
+    if [[ ! -f "$CONFIG_FILE" ]]; then
+        if [[ "$UI_LANG" == "en" ]]; then
+            err "No model is configured yet. Open a VM, or install models on a running one."
+        else
+            err "还没有装过模型。先开机，或给已经开着的机器安装模型。"
+        fi
+        return 0
+    fi
+    if [[ "$UI_LANG" == "en" ]]; then
+        proj=$(ask "Project directory" "$PWD")
+    else
+        proj=$(ask "项目目录" "$PWD")
+    fi
+    proj=${proj/#\~/$HOME}
+    if [[ ! -d "$proj" ]]; then
+        if [[ "$UI_LANG" == "en" ]]; then
+            err "No such directory: ${proj}"
+        else
+            err "没有这个目录: ${proj}"
+        fi
+        return 0
+    fi
+    ( cd "$proj" && bash "$DIR/code.sh" ) || true
+}
+
+show_sessions_detail() {
+    local i
+    show_runtime_status
+    echo
+    if [[ ${#SESS_LINES[@]} -eq 0 ]]; then
+        return 0
+    fi
+    for i in "${!SESS_LINES[@]}"; do
+        echo "  ${SESS_LINES[$i]}"
+    done
+}
+
+stop_from_panel() {
+    load_session_lines
+    if [[ ${#SESS_NAMES[@]} -eq 0 ]]; then
+        if [[ "$UI_LANG" == "en" ]]; then
+            err "No VM is running."
+        else
+            err "现在没有正在运行的机器。"
+        fi
+        return 0
+    fi
+    stop_one_session || true
+}
+
+gpu_home_panel() {
+    local choice
+    if [[ "$UI_LANG" == "en" ]]; then
+        info "This is the Colab GPU."
+    else
+        info "当前在 Colab GPU 上。"
+    fi
+    while true; do
+        echo
+        if [[ "$UI_LANG" == "en" ]]; then
+            show_menu_box "Colab GPU" \
+                "This script is running on the GPU VM." \
+                "1) Install models" \
+                "2) Install Hermes (Telegram agent)" \
+                "!Anyone who knows the bot username can make it run commands." \
+                "3) Install the simple bot (Telegram / WeCom)" \
+                "4) Enter chat" \
+                "0) Quit"
+        else
+            show_menu_box "Colab GPU" \
+                "脚本就在这台显卡上运行。" \
+                "1) 安装模型" \
+                "2) 安装 Hermes 智能体（Telegram）" \
+                "!谁知道机器人用户名，谁都能让它在虚拟机上执行命令。" \
+                "3) 安装简单聊天机器人（Telegram / 企业微信）" \
+                "4) 进入 chat" \
+                "0) 退出"
+        fi
+        echo
+        if [[ "$UI_LANG" == "en" ]]; then
+            choice=$(ask "Choose")
+        else
+            choice=$(ask "选择")
+        fi
+        case "$choice" in
+            0|q|Q|quit|exit) exit 0 ;;
+            1)
+                require_sibling remote-init.sh || continue
+                exec bash "$DIR/remote-init.sh"
+                ;;
+            2) install_hermes_local || true ;;
+            3) install_bot_local || true ;;
+            4) enter_chat_local || true ;;
+            *)
+                if [[ "$UI_LANG" == "en" ]]; then
+                    err "No such option: ${choice}"
+                else
+                    err "没有这个选项: ${choice}"
+                fi
+                ;;
+        esac
+    done
+}
+
+external_home_panel() {
+    local choice
+    if [[ "$UI_LANG" == "en" ]]; then
+        info "This is an outside computer. The GPU stays on Colab."
+    else
+        info "当前在外部电脑上。GPU 在 Colab 里。"
+    fi
+    while true; do
+        echo
+        show_runtime_status
+        echo
+        if [[ "$UI_LANG" == "en" ]]; then
+            show_menu_box "Outside computer" \
+                "Pick what to do. --gpu, --model, and --all skip this panel." \
+                "1) Open a GPU and install models" \
+                "2) Install models on a running VM" \
+                "3) Install Hermes on a running VM" \
+                "!Anyone who knows the bot username can make it run commands." \
+                "4) Install the simple bot on a running VM" \
+                "5) Edit a local project" \
+                "6) Show the balance and running VMs" \
+                "7) Stop one VM" \
+                "0) Quit"
+        else
+            show_menu_box "外部电脑" \
+                "选一项。带 --gpu、--model 或 --all 时会跳过这个面板。" \
+                "1) 开机并安装模型" \
+                "2) 给已经开着的机器安装模型" \
+                "3) 安装 Hermes 智能体（Telegram）" \
+                "!谁知道机器人用户名，谁都能让它在虚拟机上执行命令。" \
+                "4) 安装简单聊天机器人（Telegram / 企业微信）" \
+                "5) 改本机项目代码" \
+                "6) 查看余额和正在运行的机器" \
+                "7) 终止一台机器" \
+                "0) 退出"
+        fi
+        echo
+        if [[ "$UI_LANG" == "en" ]]; then
+            choice=$(ask "Choose")
+        else
+            choice=$(ask "选择")
+        fi
+        case "$choice" in
+            0|q|Q|quit|exit) exit 0 ;;
+            1) return 0 ;;
+            2) install_models_remote || true ;;
+            3) install_hermes_remote || true ;;
+            4) install_bot_remote || true ;;
+            5) edit_local_code || true ;;
+            6) show_sessions_detail || true ;;
+            7) stop_from_panel || true ;;
+            *)
+                if [[ "$UI_LANG" == "en" ]]; then
+                    err "No such option: ${choice}"
+                else
+                    err "没有这个选项: ${choice}"
+                fi
+                ;;
+        esac
+    done
+}
+
+run_on_gpu() {
+    local args=()
+    if [[ -t 0 && "$GPU_SET" == 0 && -z "$MODEL_ARG" && "$INSTALL_ALL" == 0 ]]; then
+        gpu_home_panel
+        exit 0
+    fi
+    require_sibling remote-init.sh
+    if [[ -n "$MODEL_ARG" ]]; then
+        args+=(--model "$MODEL_ARG")
+    fi
+    if [[ "$INSTALL_ALL" == 1 ]]; then
+        args+=(--all)
+    fi
+    if [[ "$LANG_SET" == 1 ]]; then
+        args+=(--lang "$UI_LANG")
+    fi
+    # bash 3.2 在 set -u 下展开空数组会报 unbound variable。
+    if [[ ${#args[@]} -eq 0 ]]; then
+        exec bash "$DIR/remote-init.sh"
+    fi
+    exec bash "$DIR/remote-init.sh" "${args[@]}"
+}
+
+if on_gpu_vm; then
+    run_on_gpu
+fi
+
+if [[ -t 0 && "$GPU_SET" == 0 && -z "$MODEL_ARG" && "$INSTALL_ALL" == 0 ]]; then
+    prepare_colab
+    if [[ "$LANG_SET" == 0 ]]; then
+        choose_lang
+        LANG_SET=1
+    fi
+    external_home_panel
+fi
 
 if [[ -t 0 && "$LANG_SET" == 0 ]]; then
     prepare_colab

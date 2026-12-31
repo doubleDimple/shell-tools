@@ -2,7 +2,7 @@
 
 在本机开一台 Google Colab GPU，装上 Ollama 和选中的开源模型。登录后自己聊天，或者用这台机器改本机项目里的代码。
 
-机器没有公网地址。大约 24 小时会被回收，磁盘一起清空。机器还在就运行 `init.sh`，机器没了就重新运行 `setup.sh`。空闲也按小时扣计算单元，不用就 `colab stop`。
+机器没有公网地址。大约 24 小时会被回收，磁盘一起清空。同一个 `setup.sh` 会自己判断是在 GPU 上还是在外面的电脑上，再用面板选择装模型、装 Hermes，或装简单聊天机器人。空闲也按小时扣计算单元，不用就 `colab stop`。
 
 ## 这台机器能做什么
 
@@ -48,29 +48,46 @@ bash google-colab/setup.sh --gpu A100 --high-mem --model llama3.1:70b
 
 命令行申请 L4、A100、G4、H100 可能申请不到。网页用的是另一条排队接口，这个脚本登不进去。申请失败时可以马上再试，或每 30 秒循环再试。这个账号第一次用 Colab 时，先用浏览器打开 <https://colab.research.google.com/> 同意服务条款。
 
-## 一键安装
+## 一个入口
 
-在本机仓库里：
-
-```bash
-bash google-colab/setup.sh
-```
-
-或者：
+在外面的电脑上，或已经登录到 GPU 里，都运行这一个脚本：
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/doubleDimple/shell-tools/master/google-colab/setup.sh)
 ```
 
-脚本会先检查本机有没有 `colab`。没有就自动安装到 `~/.local/bin/colab`。已经安装了就检查是否登录；没登录就走 Colab 自己的授权：终端里给出链接，用浏览器登录后把授权码粘贴回来。
+仓库里也可以：
 
-每次运行都会先选语言：`1` 中文，`2` English。也可以用 `--lang zh` 或 `--lang en` 跳过这一步。
+```bash
+bash google-colab/setup.sh
+```
 
-已经有机器时，先问连接、终止，还是新开。一台机器直接回车就是连接。`k` 终止一台，`a` 全部终止，终止前会再确认一次，因为磁盘会清空。`0` 退出。
+脚本先看自己跑在哪。在 Colab GPU 上（Linux，有 `/content`，并且有显卡或 Colab 的标记）直接给出这台机器的面板。在 Mac 或其他电脑上，给出外部面板。带 `--gpu`、`--model` 或 `--all` 时跳过面板，按参数安装。
 
-新开时先选显卡。每一项标着每小时扣掉的计算单元。选 A100 时还会问要不要 80GB 高内存。选 `0` 退出。
+在 GPU 上可以选：
 
-机器开出来之后，再按这台机器的实际显卡列模型。第一项是这张卡的默认模型，直接回车就装它。可以多选、选全部，或者自己填任意 Ollama 标签。
+1. 安装模型
+2. 安装 Hermes 智能体（Telegram，能执行命令）
+3. 安装简单聊天机器人（Telegram 或企业微信）
+4. 进入 `chat`
+
+在外部电脑上可以选：
+
+1. 开机并安装模型
+2. 给已经开着的机器安装模型
+3. 给已经开着的机器安装 Hermes
+4. 给已经开着的机器安装简单聊天机器人
+5. 改本机项目代码
+6. 查看余额和正在运行的机器
+7. 终止一台机器
+
+外面的电脑上，没有 `colab` 命令会自动安装到 `~/.local/bin/colab`。已经安装了就检查是否登录；没登录就走 Colab 自己的授权：终端里给出链接，用浏览器登录后把授权码粘贴回来。
+
+每次还会先选语言：`1` 中文，`2` English。`--lang zh` 或 `--lang en` 可以跳过。
+
+选「开机并安装模型」时，已经有机器会先问连接、终止，还是新开。一台机器直接回车就是连接。`k` 终止一台，`a` 全部终止，终止前会再确认一次，因为磁盘会清空。
+
+新开时先选显卡。每一项标着每小时扣掉的计算单元。选 A100 时还会问要不要 80GB 高内存。机器开出来之后，再按实际显卡列模型。第一项是默认模型，直接回车就装它。
 
 不交互：
 
@@ -82,26 +99,11 @@ bash google-colab/setup.sh --gpu A100 --model qwen3:32b
 bash google-colab/setup.sh --gpu A100 --high-mem --model llama3.1:70b
 ```
 
-## 已经登录到机器里
-
-在虚拟机的终端里从 GitHub 下载并执行。脚本会读取这台机器的实际显卡，再列出放得下的模型，直接回车安装默认的那个。
+人已经在 GPU 的终端里、只想装模型时，面板的第一项会跑 `remote-init.sh`。也可以单独运行它。不要写成 `curl | bash`，那样终端被脚本占用，就选不了模型。
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/doubleDimple/shell-tools/master/google-colab/remote-init.sh)
 ```
-
-不要写成 `curl | bash`，那样终端被脚本占用，就选不了模型。
-
-## 在 Mac 上给已经开着的机器安装
-
-还没登录、想在 Mac 上操作时：
-
-```bash
-bash google-colab/init.sh
-bash google-colab/init.sh --session a100 --model qwen3:32b
-```
-
-没有开着的机器时，它会提示先开机。有多台时，优先用其中那台 GPU。
 
 ## 改本地项目
 
@@ -128,18 +130,18 @@ colab-code --tunnel
 
 ## 手机上的 Hermes 智能体
 
-Telegram 上要的是 Nous Research 的 Hermes Agent，也就是爱马仕那种智能体：能在虚拟机上执行命令、读写文件、记住这次会话里做过的事。模型用这台机器上的 Ollama。只填 `TG_BOT_TOKEN`，不用填用户 ID。
+在面板里选 Hermes。Telegram 上装的是 Nous Research 的 Hermes Agent，也就是爱马仕那种智能体：能在虚拟机上执行命令、读写文件、记住这次会话里做过的事。模型用这台机器上的 Ollama。只填 `TG_BOT_TOKEN`，不用填用户 ID。面板问 token 时输入不显示。机器上已经有 `/root/colab-bot.env` 就直接安装。
 
-先装好模型，再在虚拟机里写 `/root/colab-bot.env`，然后：
+先装好模型。也可以自己写好配置后，在虚拟机里运行：
 
 ```bash
 colab ssh -s a100
 bash <(curl -fsSL https://raw.githubusercontent.com/doubleDimple/shell-tools/master/google-colab/hermes.sh) --daemon
 ```
 
-Hermes 要求上下文至少 64000。脚本会用这个长度重启 Ollama。A100 40GB 跑 `qwen3:32b` 可能不够，放不下就改 `OLLAMA_MODEL=qwen3:14b`。谁知道这个机器人用户名，谁都能让它在虚拟机上执行命令。不要和 `bot.sh` 同时占用同一个 token。机器回收后 Hermes 和记忆一起清掉，要重新运行。
+Hermes 要求上下文至少 64000。脚本会用这个长度重启 Ollama。A100 40GB 跑 `qwen3:32b` 可能不够，放不下就改 `OLLAMA_MODEL=qwen3:14b`。谁知道这个机器人用户名，谁都能让它在虚拟机上执行命令。不要和简单聊天机器人同时占用同一个 token。机器回收后 Hermes 和记忆一起清掉，要重新运行。
 
-`bot.sh` 是另一条更简单的通路，只把消息转给模型。企业微信走这条：工作台 → 智能机器人 → API 模式 → 使用长连接，把 BotID 和 Secret 写进同一个配置文件。个人微信没有这种官方接口。
+简单聊天机器人只把消息转给模型。企业微信走这条：工作台 → 智能机器人 → API 模式 → 使用长连接，把 BotID 和 Secret 写进同一个配置文件。允许名单留空时只回 userid，不调用模型。个人微信没有这种官方接口。
 
 配置示例在 `bot.env.example`。填好的 `/root/colab-bot.env` 不要提交。机器人开着，计算单元也继续扣。
 
