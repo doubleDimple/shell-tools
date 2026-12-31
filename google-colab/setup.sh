@@ -658,7 +658,7 @@ colab_python() {
     printf '%s\n' python3
 }
 
-# 大卡走公开接口。旧的 colab new 对 L4、A100、G4、H100 几乎总是 503，只有 T4 能开出来。
+# 大卡走公开接口。网页那条排队接口命令行登不进去；旧的 colab new 对大卡大约 30 秒就 503。
 colab_allocate() {
     local py alloc_args cli
     py=$(colab_python)
@@ -837,7 +837,7 @@ choose_allocate_retry() {
     while true; do
         echo
         if [[ "$UI_LANG" == "en" ]]; then
-            warn "Not enough capacity. Google could not allocate ${GPU}."
+            warn "The command-line interface still cannot get ${GPU}. The website uses a different queue."
             if grep -q 'Terms of Service' "$log"; then
                 warn "If this account is new, open https://colab.research.google.com/ and accept the Terms of Service, then continue."
             fi
@@ -846,7 +846,7 @@ choose_allocate_retry() {
             echo "  0) Quit"
             choice=$(ask "Choose" "1")
         else
-            warn "容量不足，暂时申请不到 ${GPU}。"
+            warn "命令行这条接口申请不到 ${GPU}。网页那条排队接口，脚本登不进去。"
             if grep -q 'Terms of Service' "$log"; then
                 warn "如果是第一次用这个账号，先用浏览器打开 https://colab.research.google.com/ 同意服务条款，然后再继续。"
             fi
@@ -916,9 +916,9 @@ allocate_new_session() {
         fi
         if [[ "$loop" == 1 && "$attempt" -gt 1 ]] && allocation_retryable "$ALLOCATE_LOG"; then
             if [[ "$UI_LANG" == "en" ]]; then
-                warn "Still no ${GPU} capacity."
+                warn "Still cannot get ${GPU} on the command-line interface."
             else
-                warn "容量不足，暂时还是申请不到 ${GPU}。"
+                warn "命令行接口还是申请不到 ${GPU}。"
             fi
             rm -f "$ALLOCATE_LOG"
             wait_before_retry "$ALLOCATE_RETRY_SECONDS"

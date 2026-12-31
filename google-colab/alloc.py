@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # 用 Colab 公开接口申请显卡。
-# colab new 走的旧接口 /tun/m/assign 对 L4、A100、G4、H100 大约 30 秒就返回 HTTP 503，
-# 只有 T4 能开出来。官网申请走 colaboratory.googleapis.com，这里用本机已经登录的 colab 凭证走同一条路。
+# 网页上的「连接」走 colab.clients6.google.com 的 CreateAssignment，能多等一会儿。
+# 命令行的 OAuth 客户端调不了那条接口。这里能用的是 colaboratory.googleapis.com，
+# 它经常在大约 30 秒后以 NO_RUNTIMES 结束。旧的 /tun/m/assign 对大卡同样大约 30 秒返回 HTTP 503。
 import argparse
 import os
 import subprocess
@@ -16,6 +17,19 @@ CONFIG_PROJECT = os.path.expanduser("~/.config/google-colab/cloud-project")
 
 def say(text):
     print(text, flush=True)
+
+
+def early_stop_line(gpu, lang, detail):
+    if lang == "en":
+        return (
+            f"[colab] The command-line request for {gpu} was cut off ({detail}). "
+            "The website waits on another interface this login cannot call, "
+            "so a machine can still open there."
+        )
+    return (
+        f"[colab] 申请 {gpu} 时，命令行接口被 Google 提前中断（{detail}）。"
+        "网页排队用的是另一条接口，这个登录身份进不去，所以网页能开出来时，这里仍会申请不到。"
+    )
 
 
 def project_from_gcloud():
@@ -283,10 +297,7 @@ def create(gpu, session_name, high_mem, project, lang):
             reasons, message = operation_reasons(operation)
             delete_runtime(session, project, runtime_id)
             if "NO_RUNTIMES" in reasons or "resource_exhausted" in message:
-                say(
-                    f"[colab] Backend returned HTTP 503 while allocating {gpu}. "
-                    "capacity temporarily unavailable (NO_RUNTIMES)."
-                )
+                say(early_stop_line(gpu, lang, "NO_RUNTIMES"))
                 return 3
             if "TOO_MANY" in " ".join(reasons) or "precondition" in message.lower():
                 say(
@@ -308,10 +319,7 @@ def create(gpu, session_name, high_mem, project, lang):
     except ApiError as exc:
         delete_runtime(session, project, runtime_id)
         if exc.status in (502, 503, 504) or exc.reason in ("NO_RUNTIMES", "TIMEOUT"):
-            say(
-                f"[colab] Backend returned HTTP {exc.status or 503} while allocating {gpu}. "
-                "capacity temporarily unavailable."
-            )
+            say(early_stop_line(gpu, lang, f"HTTP {exc.status or 503}"))
             return 3
         say(f"[colab] Allocation failed for {gpu}: {exc}")
         return 1
