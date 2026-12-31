@@ -2,6 +2,77 @@
 
 在外部电脑或 Colab VM 内运行 `setup.sh`，选择开机、管理会话、安装模型、进入智能体，或用 Colab 的模型编辑本机项目。GPU 空闲时也会扣计算单元，用完记得运行 `colab stop -s 会话名`。
 
+## 快速上手
+
+**在 Mac 上**，已[配置快捷命令](#在-mac-上配置快捷命令)的用户可在任意目录运行 `colab-setup` 打开控制台。尚未配置时，在仓库根目录把下文的 `colab-setup` 换成 `bash google-colab/setup.sh` 即可。首次登录或挂载网盘时按提示完成 Google 授权。
+
+例如，申请或复用 A100，启动 Hermes 并自动备份。
+
+```bash
+colab-setup --gpu A100 --drive
+```
+
+### 选择和切换 GPU
+
+`--drive` 会启动 Hermes。首次使用会创建备份，以后从同一 Google Drive 中恢复所选智能体缺少的文件。只用 Hermes 时，把表中的 `--drive` 换成 `--hermes`，例如 `colab-setup --gpu H100 --hermes`。
+
+| GPU | 开机或复用同名会话 | 只连接已有会话 |
+| --- | --- | --- |
+| T4 | `colab-setup --gpu T4 --drive` | `colab-setup --session t4 --drive` |
+| L4 | `colab-setup --gpu L4 --drive` | `colab-setup --session l4 --drive` |
+| A100 | `colab-setup --gpu A100 --drive` | `colab-setup --session a100 --drive` |
+| A100 高内存 | `colab-setup --gpu A100 --high-mem --drive` | `colab-setup --session a100 --drive` |
+| G4 | `colab-setup --gpu G4 --drive` | `colab-setup --session g4 --drive` |
+| H100 | `colab-setup --gpu H100 --drive` | `colab-setup --session h100 --drive` |
+
+用 `colab sessions` 查看会话名。`--session` 和 `--gpu` 二选一。喜欢菜单操作时，运行 `colab-setup`，选择「会话管理」。有机器在运行时按 `n` 新开，再选 GPU。要同时启动智能体并备份，选择「Hermes + Google Drive」。
+
+**从 A100 换到 H100** 时，如果使用命名智能体，备份和启动时都加上相同的 `--profile` 参数，例如 `--profile coder`。
+
+1. 退出 Hermes 和 SSH，在 Mac 上运行 `colab-setup --session a100 --drive-backup` 保存最新状态。若自动备份已完成，可跳过手动备份。
+2. 确认网盘有最新 ZIP，另存需要保留的项目文件。决定释放旧机器后再运行 `colab stop -s a100`，**这会清空旧机器的本地磁盘**。
+3. 运行 `colab-setup --gpu H100 --drive`，使用同一 Google 账号授权并恢复智能体。
+
+**A100 标准版与高内存版共用会话名 `a100`**。已有同名会话时会直接复用。要改变规格，请先备份并停止旧会话，再用目标规格开机。[Colab CLI 的 `--high-mem`](https://github.com/googlecolab/google-colab-cli/blob/main/docs/01_session_management.md) 用于申请高 RAM 机型。请在 GPU 终端运行 `nvidia-smi` 确认实际显存。
+
+### 登录 GPU 后直接运行
+
+在 Mac 上连接已有会话。需要 Drive 时先挂载，已挂载时可跳过第一行。**挂载后，虚拟机中的程序和 Hermes 工具都可以访问网盘文件。**
+
+```bash
+colab drivemount -s a100
+colab ssh -s a100
+```
+
+在 GPU 终端运行以下命令，脚本会自动识别当前机器。这里无需 `--gpu` 或 `--session`。没有挂载网盘时，把 `--drive` 换成 `--hermes`。
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/doubleDimple/shell-tools/master/google-colab/setup.sh) --drive
+```
+
+### 在 Mac 上配置快捷命令
+
+`colab-setup` 是本机的启动脚本，`colab` 是官方 CLI。已配置过的电脑只需运行 `colab-setup --help` 检查。新电脑可在仓库根目录执行以下命令，创建目录软链接和启动脚本。若目标路径已存在，请先检查它的指向。
+
+```bash
+mkdir -p "$HOME/.local/bin"
+if [ -f "$PWD/google-colab/setup.sh" ] && [ ! -e "$HOME/google-colab" ] && [ ! -L "$HOME/google-colab" ]; then
+    ln -s "$PWD/google-colab" "$HOME/google-colab"
+fi
+if [ "$HOME/google-colab/setup.sh" -ef "$PWD/google-colab/setup.sh" ] &&
+    [ ! -e "$HOME/.local/bin/colab-setup" ] && [ ! -L "$HOME/.local/bin/colab-setup" ]; then
+    cat > "$HOME/.local/bin/colab-setup" <<'EOF'
+#!/usr/bin/env bash
+exec bash "$HOME/google-colab/setup.sh" "$@"
+EOF
+    chmod +x "$HOME/.local/bin/colab-setup"
+fi
+export PATH="$HOME/.local/bin:$PATH"
+colab-setup --help
+```
+
+如果新开终端后找不到命令，把上面的 `export PATH` 那一行加到 `~/.zshrc`。也可以直接运行 `bash ~/google-colab/setup.sh`。仓库更新后快捷命令会使用最新的本地脚本。
+
 ## 一键运行 Hermes Agent（爱马仕）
 
 **已经有一台 GPU**，从仓库根目录运行以下命令。它只连接运行中的会话，安装并验证后直接进入 Hermes 终端。无需云模型 API key 或 Telegram token。
@@ -57,6 +128,8 @@ Hermes 默认可使用终端、文件和技能等[工具集](https://hermesagent
 ### 用 Google Drive 备份和恢复 Hermes
 
 从电脑终端选择「Hermes + Google Drive」，或在原命令后加 `--drive`。脚本会复用已挂载的网盘。需要挂载时，会调用 [Colab CLI 的 drivemount](https://github.com/googlecolab/google-colab-cli#readme)，按提示在浏览器里授权。**挂载后，虚拟机里的程序和 Hermes 工具都能访问网盘文件。** 只在自己信任的会话上使用。新机器可能需要[重新授权](https://research.google.com/colaboratory/faq.html)。
+
+Mac 上的 Colab CLI 默认通过[系统钥匙串](https://github.com/googlecolab/google-colab-cli/blob/main/src/colab_cli/auth.py)管理登录令牌。启动脚本会检查登录状态，上传给 GPU 的脚本包和 Hermes 的 Drive 备份均不包含本机的 Colab 登录凭据。共享代码仓库不会共享你的授权。
 
 ```bash
 # 已有 a100，立即保存一次。无需加载模型，也不会关机
@@ -130,7 +203,7 @@ Colab 条款禁止文件托管、媒体分发，以及和交互式计算无关�
 
 菜单里的单价是 2026-12 的测量值，H100 大约是 2026-07 的数。Google 会改价，以 `colab usage` 显示的 Usage rate 为准。下表按 1000 个计算单元估算，也就是 Ultra 5x 一个月的额度，并且假设机器一直开着。
 
-| 显卡 | 显存 | 单元/小时 | 1000 单元大约 | 默认模型 |
+| 显卡 | 参考显存 | 单元/小时 | 1000 单元大约 | 普通聊天默认模型 |
 | --- | --- | --- | --- | --- |
 | T4 | 16GB | 1.32 | 31 天 | `qwen3:14b`，中文和代码 |
 | L4 | 24GB | 2.73 | 15 天 | `gemma4:26b`。中文和代码改 `qwen3:14b` |
@@ -145,7 +218,7 @@ Qwen3 会再生成一个关掉推理的编程模型，避免思考文字混进�
 
 ### A100
 
-标准版是 40GB，会话名 `a100`，大约 9.59 单元/小时。默认模型是 `qwen3:32b`。`llama3.1:70b` 要 80GB 高内存：
+标准版的会话名为 `a100`，普通聊天默认使用 `qwen3:32b`。如果计划运行 `llama3.1:70b`，可以申请高内存机型。实际可用显存以 `nvidia-smi` 为准。
 
 ```bash
 bash google-colab/setup.sh --gpu A100 --high-mem --model llama3.1:70b
@@ -177,7 +250,7 @@ bash google-colab/setup.sh
 
 选「会话管理」时，已经有机器会先问连接、终止，还是新开。一台机器直接回车就是连接。`k` 终止一台，`a` 全部终止，终止前会再确认一次，因为磁盘会清空。
 
-新开时先选显卡。每一项标着每小时扣掉的计算单元。A100 标准版和 80GB 高内存版分开列出。机器开出来之后，再按实际显卡列模型。第一项是默认模型，直接回车就装它。
+新开时先选显卡。每一项标着每小时扣掉的计算单元。A100 标准版和高内存版分开列出。机器开出来之后，再按实际显卡列模型。第一项是默认模型，直接回车就装它。
 
 不交互：
 

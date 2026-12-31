@@ -87,12 +87,16 @@ bash <(curl -fsSL https://raw.githubusercontent.com/doubleDimple/shell-tools/mas
 
 这台机器只给自己用。它没有公网地址，不要把聊天页面公开到互联网，也不要交给别人调用。会话大约 24 小时回收，磁盘清空，空闲也按小时扣计算单元。
 
-显卡和默认模型：T4 16GB 用 `qwen3:14b`（约 1.32 单元/小时，1000 单元大约能开一个月）。A100 标准版 40GB 用 `qwen3:32b`（约 9.59 单元/小时，1000 单元大约 4 天）。70B 要 A100 高内存 80GB。单价以 `colab usage` 为准。
+在仓库根目录运行以下命令。已配置 `colab-setup` 的 Mac 可以在任意目录用它代替 `bash google-colab/setup.sh`。
 
-```bash
-bash google-colab/setup.sh
-bash google-colab/setup.sh --hermes                 # 使用已开的 GPU
-bash google-colab/setup.sh --gpu A100 --hermes      # 开机或复用会话
-```
+| 用途 | 命令 |
+| --- | --- |
+| 打开控制台 | `bash google-colab/setup.sh` |
+| 在已开的 GPU 上启动 Hermes | `bash google-colab/setup.sh --hermes` |
+| 开机或复用 A100，启动 Hermes | `bash google-colab/setup.sh --gpu A100 --hermes` |
+| 开机或复用 H100，恢复记忆并自动备份 | `bash google-colab/setup.sh --gpu H100 --drive` |
+| 只连接已有的 a100 并启用备份 | `bash google-colab/setup.sh --session a100 --drive` |
 
-目录：[`google-colab/`](./google-colab/)
+`--drive` 会启用 Hermes。首次挂载 Google Drive 时按提示授权，挂载后虚拟机里的程序可访问网盘文件。退出 SSH 后机器仍会计费，单价以 `colab usage` 为准。
+
+查看 [Mac 快捷命令、各型号开机与换机、GPU 内直接运行](./google-colab/README.md#快速上手) 和 [Google Drive 备份与恢复](./google-colab/README.md#用-google-drive-备份和恢复-hermes)。
