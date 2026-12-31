@@ -309,38 +309,6 @@ choose_models() {
     parse_model_choice "$choice"
 }
 
-load_session_lines() {
-    SESS_NAMES=()
-    SESS_LINES=()
-    local raw line name
-    raw=$("$COLAB_BIN" sessions 2>/dev/null || true)
-    while IFS= read -r line; do
-        [[ "$line" == \[* ]] || continue
-        name=${line%%]*}
-        name=${name#\[}
-        [[ -n "$name" && "$name" != "?" ]] || continue
-        SESS_NAMES+=("$name")
-        SESS_LINES+=("$line")
-    done <<<"$raw"
-}
-
-apply_session_line() {
-    local line="$1" hw
-    SESSION=${line%%]*}
-    SESSION=${SESSION#\[}
-    hw=$(printf '%s\n' "$line" | sed -n 's/.*Hardware: \([^|]*\).*/\1/p')
-    hw=$(printf '%s' "$hw" | awk '{$1=$1; print}')
-    GPU_KNOWN=0
-    if [[ -n "$hw" ]]; then
-        GPU_KNOWN=1
-    fi
-    GPU=$(printf '%s' "$hw" | tr '[:lower:]' '[:upper:]')
-    VRAM=$(gpu_vram "$GPU")
-    if [[ "$VRAM" == 0 && "$GPU" != "CPU" && -n "$GPU" ]]; then
-        VRAM=16
-    fi
-}
-
 # High-RAM 描述系统内存。模型菜单按 GPU 实测的 MiB 分档，与 remote-init.sh 一致。
 detect_a100_vram() {
     local output
@@ -360,8 +328,8 @@ pick_session() {
     load_session_lines
     if [[ -n "$SESSION_ARG" ]]; then
         for i in "${!SESS_NAMES[@]}"; do
-            if [[ "${SESS_NAMES[$i]}" == "$SESSION_ARG" ]]; then
-                apply_session_line "${SESS_LINES[$i]}"
+            if [[ "${SESS_NAMES[$i]}" == "$SESSION_ARG" || "${SESS_IDS[$i]}" == "$SESSION_ARG" ]]; then
+                use_session "$i"
                 return
             fi
         done
@@ -381,7 +349,7 @@ pick_session() {
         exit 1
     fi
     if [[ ${#SESS_NAMES[@]} -eq 1 ]]; then
-        apply_session_line "${SESS_LINES[0]}"
+        use_session 0
         return
     fi
     for i in "${!SESS_LINES[@]}"; do
@@ -391,7 +359,7 @@ pick_session() {
         fi
     done
     if [[ "$gpu_count" == 1 ]]; then
-        apply_session_line "${SESS_LINES[$gpu_index]}"
+        use_session "$gpu_index"
         return
     fi
     echo
@@ -401,7 +369,7 @@ pick_session() {
         echo "=== 正在运行的机器 ==="
     fi
     for i in "${!SESS_NAMES[@]}"; do
-        echo "  $((i + 1))) ${SESS_NAMES[$i]}"
+        echo "  $((i + 1))) ${SESS_LABELS[$i]}"
         echo "      ${SESS_LINES[$i]}"
     done
     if [[ "$UI_LANG" == "en" ]]; then
@@ -415,12 +383,12 @@ pick_session() {
         exit 0
     fi
     if [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= ${#SESS_NAMES[@]} )); then
-        apply_session_line "${SESS_LINES[$((choice - 1))]}"
+        use_session "$((choice - 1))"
         return
     fi
     for i in "${!SESS_NAMES[@]}"; do
         if [[ "${SESS_NAMES[$i]}" == "$choice" ]]; then
-            apply_session_line "${SESS_LINES[$i]}"
+            use_session "$i"
             return
         fi
     done

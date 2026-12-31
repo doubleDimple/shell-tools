@@ -62,6 +62,7 @@ NO_LAUNCH=0
 TELEGRAM=0
 TELEGRAM_SETUP=0
 SESSION_ARG=""
+CONNECT=0
 PROFILE=""
 DRIVE=""
 
@@ -74,6 +75,7 @@ usage() {
 Colab  /  Ollama + Hermes Agent
 
   bash setup.sh                                       打开控制台 / Control panel
+  bash setup.sh --connect                             登录已有机器（含网页端） / SSH into a running VM
   bash setup.sh --hermes                              启用智能体 / Start an agent
   bash setup.sh --hermes --session a100               复用会话 / Existing session
   bash setup.sh --session a100 --telegram-setup       设置机器人权限 / Configure bot access
@@ -89,7 +91,8 @@ Colab  /  Ollama + Hermes Agent
   --telegram        启动 Telegram，复用权限 / Start Telegram with saved access rules
   --telegram-setup  设置管理员、问答用户和群并启动 / Configure Telegram roles and start
   --no-launch       只安装、验证和配置 / Configure Hermes without opening the CLI
-  --session NAME    在已有会话中启用 Hermes / Use an existing VM for Hermes
+  --connect         只连接已有机器，可加 --session NAME / SSH only, optionally select --session NAME
+  --session NAME    指定已有会话，默认启用 Hermes / Existing session, starts Hermes by default
   --gpu GPU         T4, L4, A100, G4, H100   创建或复用 / Open or reuse
   --high-mem        申请高 RAM 规格，显存以实际分配为准 / Request high system RAM
   --model TAG       Ollama 模型，普通安装可用逗号分隔 / Ollama tag, one for Hermes
@@ -118,7 +121,8 @@ while [[ $# -gt 0 ]]; do
                 exit 2
             fi
             DRIVE="$1"; HERMES=1; shift ;;
-        --session) SESSION_ARG="$2"; HERMES=1; shift 2 ;;
+        --connect) CONNECT=1; shift ;;
+        --session) SESSION_ARG="$2"; shift 2 ;;
         --profile) PROFILE="$2"; HERMES=1; shift 2 ;;
         --telegram) TELEGRAM=1; HERMES=1; shift ;;
         --telegram-setup) TELEGRAM_SETUP=1; TELEGRAM=1; HERMES=1; shift ;;
@@ -136,6 +140,16 @@ while [[ $# -gt 0 ]]; do
         *) err "未知参数 / Unknown argument: $1"; usage; exit 2 ;;
     esac
 done
+
+if [[ "$CONNECT" == 1 ]]; then
+    if [[ "$HERMES" == 1 || "$GPU_SET" == 1 || "$HIGH_MEM" == 1 || -n "$MODEL_ARG" || "$INSTALL_ALL" == 1 ]]; then
+        err "$(localize '--connect 只登录已有机器，只能搭配 --session 和 --lang。' \
+                        '--connect only opens SSH on a running VM. Only --session and --lang can be combined with it.')"
+        exit 2
+    fi
+elif [[ -n "$SESSION_ARG" ]]; then
+    HERMES=1
+fi
 
 if [[ "$HERMES" == 1 ]]; then
     if [[ "$DRIVE" == --drive-* && ( "$GPU_SET" == 1 || "$TELEGRAM" == 1 || "$NO_LAUNCH" == 1 || -n "$MODEL_ARG" ) ]]; then
@@ -203,15 +217,13 @@ gpu_label() {
 
 show_runtime_status() {
     load_session_lines
-    local balance="—" gpus="" line hw count
+    local balance="—" gpus="" hw count
     balance=$("$COLAB_BIN" usage 2>/dev/null | awk -F': ' '/^Current balance:/ {print $2; exit}')
     balance=${balance%% *}
     [[ -n "$balance" ]] || balance="—"
     count=${#SESS_NAMES[@]}
     if [[ "$count" -gt 0 ]]; then
-        for line in "${SESS_LINES[@]}"; do
-            hw=$(printf '%s\n' "$line" | sed -n 's/.*Hardware: \([^|]*\).*/\1/p')
-            hw=$(printf '%s' "$hw" | awk '{$1=$1; print}')
+        for hw in "${SESS_HW[@]}"; do
             [[ -n "$hw" ]] || hw="?"
             if [[ -n "$gpus" ]]; then
                 gpus+=", "
@@ -312,7 +324,6 @@ if (( VRAM >= 40 )); then
     CTX=16384
 fi
 
-CONNECT=0
 PREPARED=0
 
 prepare_colab() {
@@ -326,73 +337,16 @@ prepare_colab() {
     PREPARED=1
 }
 
-load_session_lines() {
-    SESS_NAMES=()
-    SESS_LINES=()
-    SESS_SSH=()
-    SESS_LABELS=()
-    local raw line name endpoint hw
-    raw=$("$COLAB_BIN" sessions) || return 1
-    while IFS= read -r line; do
-        [[ "$line" == \[* ]] || continue
-        name=${line%%]*}
-        name=${name#\[}
-        [[ -n "$name" ]] || continue
-        endpoint=${line#*] }
-        endpoint=${endpoint%%|*}
-        endpoint=$(printf '%s' "$endpoint" | awk '{$1=$1; print}')
-        hw=$(printf '%s\n' "$line" | sed -n 's/.*Hardware: \([^|]*\).*/\1/p')
-        hw=$(printf '%s' "$hw" | awk '{$1=$1; print}')
-        [[ -n "$hw" ]] || hw="?"
-        if [[ "$name" == "?" ]]; then
-            # 服务器上有机器，但本机没有登录信息。colab ssh 进不去，不列出来就没法关掉，新机器也开不了。
-            [[ -n "$endpoint" ]] || continue
-            SESS_NAMES+=("$endpoint")
-            SESS_SSH+=(0)
-            if [[ "$UI_LANG" == "en" ]]; then
-                SESS_LABELS+=("unnamed ${hw}")
-            else
-                SESS_LABELS+=("未命名 ${hw}")
-            fi
-        else
-            SESS_NAMES+=("$name")
-            SESS_SSH+=(1)
-            SESS_LABELS+=("$name")
-        fi
-        SESS_LINES+=("$line")
-    done <<<"$raw"
-}
-
-apply_session_line() {
-    local line="$1" hw shape
-    SESSION=${line%%]*}
-    SESSION=${SESSION#\[}
-    hw=$(printf '%s\n' "$line" | sed -n 's/.*Hardware: \([^|]*\).*/\1/p')
-    shape=$(printf '%s\n' "$line" | sed -n 's/.*Shape: \([^|]*\).*/\1/p')
-    hw=$(printf '%s' "$hw" | awk '{$1=$1; print}')
-    shape=$(printf '%s' "$shape" | awk '{$1=$1; print}')
-    GPU=$(printf '%s' "$hw" | tr '[:lower:]' '[:upper:]')
-    VRAM=$(gpu_vram "$GPU")
-    case "$shape" in
-        High-RAM) HIGH_MEM=1 ;;
-        Standard) HIGH_MEM=0 ;;
-        *) HIGH_MEM=unknown ;;
-    esac
-    if [[ "$VRAM" == 0 ]]; then
-        VRAM=16
-    fi
-}
-
-# 把编号或会话名解析成 SESS_NAMES 里的名字。找到则打印名字。
-pick_session_name() {
+# 把编号或会话名转换为同一份列表中的下标。
+pick_session_index() {
     local choice="$1" i
     if [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= ${#SESS_NAMES[@]} )); then
-        echo "${SESS_NAMES[$((choice - 1))]}"
+        echo "$((choice - 1))"
         return 0
     fi
     for i in "${!SESS_NAMES[@]}"; do
-        if [[ "$choice" == "${SESS_NAMES[$i]}" ]]; then
-            echo "$choice"
+        if [[ "$choice" == "${SESS_NAMES[$i]}" || "$choice" == "${SESS_IDS[$i]}" ]]; then
+            echo "$i"
             return 0
         fi
     done
@@ -400,17 +354,16 @@ pick_session_name() {
 }
 
 stop_one_session() {
-    local target="" choice confirm
+    local target choice confirm index
     if [[ ${#SESS_NAMES[@]} -eq 1 ]]; then
-        target="${SESS_NAMES[0]}"
+        target="${SESS_IDS[0]}"
     else
         if [[ "$UI_LANG" == "en" ]]; then
             choice=$(ask "Which VM to stop? Number or name")
         else
             choice=$(ask "终止哪一台？编号或会话名")
         fi
-        target=$(pick_session_name "$choice") || true
-        if [[ -z "$target" ]]; then
+        if ! index=$(pick_session_index "$choice"); then
             if [[ "$UI_LANG" == "en" ]]; then
                 err "No such VM: $choice"
             else
@@ -418,6 +371,7 @@ stop_one_session() {
             fi
             return
         fi
+        target="${SESS_IDS[$index]}"
     fi
     if [[ "$UI_LANG" == "en" ]]; then
         confirm="Stop ${target}? Its disk will be wiped"
@@ -449,7 +403,7 @@ stop_all_sessions() {
         confirm="终止全部 ${#SESS_NAMES[@]} 台？这些机器的磁盘都会清掉"
     fi
     ask_yn "$confirm" "n" || return
-    for id in "${SESS_NAMES[@]}"; do
+    for id in "${SESS_IDS[@]}"; do
         if ! "$COLAB_BIN" stop -s "$id"; then
             failed=1
         fi
@@ -472,9 +426,9 @@ stop_all_sessions() {
 
 # 有正在运行的机器时，先问连上去、终止，还是新开。多台必须指定编号。0 表示连接。
 choose_existing_or_new() {
-    local i choice prompt target first=1
+    local i choice prompt first=1
     while true; do
-        load_session_lines
+        load_session_lines || exit 1
         echo
         if [[ ${#SESS_NAMES[@]} -eq 0 ]]; then
             if [[ "$first" == 1 ]]; then
@@ -515,19 +469,7 @@ choose_existing_or_new() {
             prompt="编号连接，k 终止一台，a 全部终止，n 新开"
         fi
         for i in "${!SESS_NAMES[@]}"; do
-            if [[ "${SESS_SSH[$i]}" == 1 ]]; then
-                if [[ "$UI_LANG" == "en" ]]; then
-                    echo "  $((i + 1))) connect ${SESS_LABELS[$i]}"
-                else
-                    echo "  $((i + 1))) 连接 ${SESS_LABELS[$i]}"
-                fi
-            else
-                if [[ "$UI_LANG" == "en" ]]; then
-                    echo "  $((i + 1))) ${SESS_LABELS[$i]} (no SSH login, can only be stopped)"
-                else
-                    echo "  $((i + 1))) ${SESS_LABELS[$i]}（命令行进不去，只能终止）"
-                fi
-            fi
+            echo "  $((i + 1))) $(localize '连接' 'Connect') ${SESS_LABELS[$i]}"
             echo "      ${SESS_LINES[$i]}"
         done
         if [[ "$UI_LANG" == "en" ]]; then
@@ -541,11 +483,10 @@ choose_existing_or_new() {
             echo "  n) 新开一台"
             echo "  0) 退出"
         fi
-        if [[ ${#SESS_NAMES[@]} -eq 1 && "${SESS_SSH[0]}" == 1 && "${SESS_LINES[0]}" != *"Hardware: CPU"* ]]; then
+        if [[ ${#SESS_NAMES[@]} -eq 1 ]]; then
             choice=$(ask "$prompt" "1")
         else
-            # 只剩 CPU，或有一台命令行进不去的机器时，回车应该去新开，而不是连上那台 CPU。
-            choice=$(ask "$prompt" "n")
+            choice=$(ask "$prompt" "0")
         fi
         case "$choice" in
             0|q|Q|quit|exit) exit 0 ;;
@@ -553,22 +494,9 @@ choose_existing_or_new() {
             k|K) stop_one_session || true; continue ;;
             a|A) stop_all_sessions || true; continue ;;
         esac
-        target=$(pick_session_name "$choice") || true
-        if [[ -n "$target" ]]; then
-            for i in "${!SESS_NAMES[@]}"; do
-                if [[ "${SESS_NAMES[$i]}" == "$target" ]]; then
-                    if [[ "${SESS_SSH[$i]}" != 1 ]]; then
-                        if [[ "$UI_LANG" == "en" ]]; then
-                            warn "${SESS_LABELS[$i]} has no SSH login. Stop it with k or a, then choose n to start a new VM."
-                        else
-                            warn "${SESS_LABELS[$i]} 没有登录信息，colab ssh 进不去。先用 k 或 a 关掉，再选 n 新开。"
-                        fi
-                        continue
-                    fi
-                    apply_session_line "${SESS_LINES[$i]}"
-                    return 0
-                fi
-            done
+        if i=$(pick_session_index "$choice"); then
+            use_session "$i" || exit 1
+            return 0
         fi
         if [[ "$UI_LANG" == "en" ]]; then
             err "No such VM: $choice"
@@ -626,21 +554,23 @@ wizard_choose() {
     python3 "$DIR/menu.py" "$UI_LANG" "$@"
 }
 
-# 只选有登录信息的会话。脚本模式下多台机器必须给出名字。
+# 先选择机器，未登记的会话只在选中后写入本机。
 select_session() {
     local i sel labels=() indexes=()
     load_session_lines || return 1
     for i in "${!SESS_NAMES[@]}"; do
-        [[ "${SESS_SSH[$i]}" == 1 ]] || continue
-        [[ -z "$SESSION_ARG" || "${SESS_NAMES[$i]}" == "$SESSION_ARG" ]] || continue
-        if [[ "$HERMES" == 1 && "${SESS_LINES[$i]}" == *"Hardware: CPU"* ]]; then
+        [[ -z "$SESSION_ARG" || "${SESS_NAMES[$i]}" == "$SESSION_ARG" || "${SESS_IDS[$i]}" == "$SESSION_ARG" ]] || continue
+        if [[ "$HERMES" == 1 && "${SESS_HW[$i]}" == CPU ]]; then
             continue
         fi
         indexes+=("$i")
         labels+=("${SESS_LABELS[$i]}  ·  ${SESS_LINES[$i]#*Hardware: }")
     done
     if [[ ${#indexes[@]} -eq 0 ]]; then
-        if [[ ${#SESS_NAMES[@]} -eq 0 && "$DRIVE" != --drive-* ]]; then
+        if [[ "$CONNECT" == 1 ]]; then
+            err "$(localize '找不到匹配的运行中会话。请用 colab sessions 查看，或检查网页和 CLI 登录的账号。' \
+                            'No matching VM is running. Check colab sessions and the account used in your browser and CLI.')"
+        elif [[ ${#SESS_NAMES[@]} -eq 0 && "$DRIVE" != --drive-* ]]; then
             err "$(localize '当前没有运行中的机器。--session 只能连接已有会话。要开机，请指定 GPU 型号，例如 --gpu A100。' \
                             'No VMs are running. --session only connects to an existing VM. To start one, specify a GPU such as --gpu A100.')"
         elif [[ -n "$SESSION_ARG" ]]; then
@@ -659,9 +589,10 @@ select_session() {
         [[ "$sel" != -1 ]] || return 1
     else
         err "$(localize '多台机器正在运行，请加 --session 会话名' 'Multiple VMs running. Specify --session NAME')"
+        printf '  %s\n' "${labels[@]}" >&2
         return 1
     fi
-    apply_session_line "${SESS_LINES[${indexes[$sel]}]}"
+    use_session "${indexes[$sel]}"
 }
 
 # 一个包带齐运行时脚本。凭据只在 GPU 上输入和读取，不下载到外部电脑。
@@ -807,6 +738,10 @@ setup_menu() {
 }
 
 if on_gpu_vm; then
+    if [[ "$CONNECT" == 1 ]]; then
+        err "$(localize '已经在虚拟机内，请在本地电脑上使用 --connect。' 'Already on the VM. Use --connect on your local computer.')"
+        exit 2
+    fi
     if [[ -n "$SESSION_ARG" ]]; then
         err "$(localize '已在虚拟机内，请去掉 --session' 'Already on the VM. Omit --session')"
         exit 2
@@ -819,6 +754,12 @@ if on_gpu_vm; then
     if [[ -n "$MODEL_ARG" ]]; then args+=(--model "$MODEL_ARG"); fi
     if [[ "$INSTALL_ALL" == 1 ]]; then args+=(--all); fi
     exec bash "$DIR/remote-init.sh" "${args[@]}"
+fi
+
+if [[ "$CONNECT" == 1 ]]; then
+    prepare_colab
+    select_session
+    exec "$COLAB_BIN" ssh -s "$SESSION"
 fi
 
 if [[ "$HERMES" == 1 && "$GPU_SET" == 0 ]]; then
@@ -849,10 +790,10 @@ import sys
 lang, gpu, session = sys.argv[1:4]
 if lang == "en":
     rows = [
-        ("title", f"  Connected    {gpu}    session {session}"),
+        ("title", f"  Connecting    {gpu}    session {session}"),
         ("rule", ""),
         ("head", "  Chat"),
-        ("text", "  Entering this VM now."),
+        ("text", "  After installing the model or agent, run"),
         ("cmd", "  chat"),
         ("cmd", "  hermes --cli   (Hermes Agent)"),
         ("text", "  Type exit to leave the VM."),
@@ -863,10 +804,10 @@ if lang == "en":
     ]
 else:
     rows = [
-        ("title", f"  已连接    {gpu}    会话 {session}"),
+        ("title", f"  正在连接    {gpu}    会话 {session}"),
         ("rule", ""),
         ("head", "  聊天"),
-        ("text", "  马上进入这台机器。直接输入"),
+        ("text", "  装好模型或智能体后可使用以下命令"),
         ("cmd", "  chat"),
         ("cmd", "  hermes --cli   (Hermes Agent)"),
         ("text", "  输入 exit 离开这台机器。"),
@@ -922,26 +863,6 @@ CTX=8192
 if (( VRAM >= 40 )); then
     CTX=16384
 fi
-
-colab_python() {
-    local target py
-    target=$(readlink "$COLAB_BIN" 2>/dev/null || true)
-    if [[ -z "$target" ]]; then
-        target=$COLAB_BIN
-    elif [[ "$target" != /* ]]; then
-        target="$(cd "$(dirname "$COLAB_BIN")" && pwd)/$target"
-    fi
-    py="$(dirname "$target")/python"
-    if [[ -x "$py" ]]; then
-        printf '%s\n' "$py"
-        return
-    fi
-    if [[ -x "${HOME}/.local/share/google-colab-cli/bin/python" ]]; then
-        printf '%s\n' "${HOME}/.local/share/google-colab-cli/bin/python"
-        return
-    fi
-    printf '%s\n' python3
-}
 
 # 优先使用 Colab 公开接口，缺少 alloc.py 时沿用官方 CLI。
 colab_allocate() {
@@ -1000,7 +921,7 @@ session_is_up() {
     for i in "${!SESS_NAMES[@]}"; do
         [[ "${SESS_NAMES[$i]}" == "$SESSION" ]] || continue
         # 两种 A100 共用 a100。首次复用、重试和新开机都要核对 Google 返回的规格。
-        apply_session_line "${SESS_LINES[$i]}"
+        use_session "$i" || exit 1
         if [[ "$GPU" != "$requested_gpu" || ( ( "$GPU" == A100 || "$GPU" == T4 ) && "$HIGH_MEM" != "$requested_high" ) ]]; then
             err "$(localize "会话 ${SESSION} 为 $(gpu_label)，与请求的 ${GPU_LABEL} 不符。" \
                             "Session ${SESSION} is $(gpu_label), requested ${GPU_LABEL}.")"
@@ -1009,6 +930,13 @@ session_is_up() {
             exit 1
         fi
         return 0
+    done
+    for i in "${!SESS_NAMES[@]}"; do
+        if [[ "${SESS_LINES[$i]}" == '[?]'* && "${SESS_HW[$i]}" == "$requested_gpu" ]]; then
+            err "$(localize "有多台 ${requested_gpu}，请运行 colab-setup 选择已有机器。已取消新建。" \
+                            "Multiple ${requested_gpu} VMs found. Choose one in colab-setup. No new VM requested.")"
+            exit 1
+        fi
     done
     return 1
 }
@@ -1060,7 +988,7 @@ offer_stop_then_retry() {
         choice=$(ask "选择" "0")
     fi
     [[ "$choice" == 1 ]] || return 1
-    for id in "${SESS_NAMES[@]}"; do
+    for id in "${SESS_IDS[@]}"; do
         "$COLAB_BIN" stop -s "$id" || true
     done
     return 0

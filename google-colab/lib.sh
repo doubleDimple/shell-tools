@@ -374,3 +374,106 @@ gpu_vram() {
 session_name_for() {
     echo "$1" | tr '[:upper:]' '[:lower:]'
 }
+
+colab_python() {
+    local target py
+    target=$(readlink "$COLAB_BIN" 2>/dev/null || true)
+    if [[ -z "$target" ]]; then
+        target=$COLAB_BIN
+    elif [[ "$target" != /* ]]; then
+        target="$(cd "$(dirname "$COLAB_BIN")" && pwd)/$target"
+    fi
+    py="$(dirname "$target")/python"
+    if [[ -x "$py" ]]; then
+        printf '%s\n' "$py"
+        return
+    fi
+    if [[ -x "${HOME}/.local/share/google-colab-cli/bin/python" ]]; then
+        printf '%s\n' "${HOME}/.local/share/google-colab-cli/bin/python"
+        return
+    fi
+    printf '%s\n' python3
+}
+
+# [?] 表示本机没有会话名。浏览列表时只拟定名称，选中后才向 CLI 登记。
+# SESS_IDS 始终保留原始的 CLI 标识，未登记的机器仍可用 endpoint 终止。
+load_session_lines() {
+    SESS_NAMES=()
+    SESS_IDS=()
+    SESS_LINES=()
+    SESS_LABELS=()
+    SESS_HW=()
+    local raw line name id hw i j base suffix preferred=()
+    raw=$("$COLAB_BIN" sessions) || return 1
+    while IFS= read -r line; do
+        # CLI 的空列表、清理过期记录等提示也以 [colab] 开头。
+        [[ "$line" == \[*\]*" | Hardware: "* ]] || continue
+        name=${line%%]*}
+        name=${name#\[}
+        [[ -n "$name" ]] || continue
+        hw=$(printf '%s\n' "$line" | sed -n 's/.*Hardware: \([^|]*\).*/\1/p' | awk '{$1=$1; print}')
+        id=$name
+        if [[ "$name" == "?" ]]; then
+            id=${line#*] }
+            id=${id%%|*}
+            id=$(printf '%s' "$id" | awk '{$1=$1; print}')
+            [[ -n "$id" ]] || continue
+            name=$(session_name_for "$hw")
+            [[ "$name" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || name=vm
+        fi
+        preferred+=("$name")
+        SESS_IDS+=("$id")
+        SESS_HW+=("$hw")
+        SESS_LINES+=("$line")
+    done <<<"$raw"
+
+    for i in "${!SESS_IDS[@]}"; do
+        base=${preferred[$i]}
+        name=$base
+        if [[ "${SESS_LINES[$i]}" == '[?]'* ]]; then
+            # 同型号多台时不按瞬时列表顺序分配名称，也不抢占已有名称。
+            for j in "${!preferred[@]}"; do
+                if [[ "$i" != "$j" && ( "${preferred[$j]}" == "$base" || "${SESS_HW[$i]}" == "${SESS_HW[$j]}" ) ]]; then
+                    suffix=$(printf '%s' "${SESS_IDS[$i]}" | LC_ALL=C tr -cd 'A-Za-z0-9' | tail -c 8)
+                    name="${base}-${suffix}"
+                    break
+                fi
+            done
+            if [[ "$UI_LANG" == en ]]; then
+                SESS_LABELS+=("$name (register locally on connection)")
+            else
+                SESS_LABELS+=("${name}（连接时登记到本机）")
+            fi
+        else
+            SESS_LABELS+=("$name")
+        fi
+        SESS_NAMES+=("$name")
+    done
+}
+
+# setup.sh 和独立运行的 init.sh 都必须先精确匹配选中的机器，再上传文件或打开 SSH。
+use_session() {
+    local i="$1" py
+    SESSION=${SESS_NAMES[$i]}
+    if [[ "${SESS_LINES[$i]}" == '[?]'* ]]; then
+        py=$(colab_python)
+        if ! "$py" "$DIR/alloc.py" attach --endpoint "${SESS_IDS[$i]}" --session "$SESSION" --lang "$UI_LANG"; then
+            return 1
+        fi
+        if [[ "$UI_LANG" == en ]]; then
+            ok "Registered existing VM as ${SESSION} on this computer"
+        else
+            ok "已将现有机器登记为本机会话 ${SESSION}"
+        fi
+    fi
+    GPU=$(printf '%s' "${SESS_HW[$i]}" | tr '[:lower:]' '[:upper:]')
+    GPU_KNOWN=0
+    if [[ -n "$GPU" ]]; then GPU_KNOWN=1; fi
+    VRAM=$(gpu_vram "$GPU")
+    if [[ "$VRAM" == 0 && "$GPU" != CPU && -n "$GPU" ]]; then VRAM=16; fi
+    case "${SESS_LINES[$i]}" in
+        *"Shape: High-RAM"*) HIGH_MEM=1 ;;
+        *"Shape: Standard"*) HIGH_MEM=0 ;;
+        *) HIGH_MEM=unknown ;;
+    esac
+}

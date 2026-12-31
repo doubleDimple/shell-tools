@@ -12,6 +12,28 @@
 colab-setup --gpu A100 --drive
 ```
 
+### 在网页开好机器后从 Mac 连接
+
+在 Colab 网页上等到笔记本连接成功，再在 Mac 上运行以下命令。它只登录已有机器，不会申请新机器、安装模型或挂载网盘。
+
+```bash
+colab-setup --connect
+```
+
+只有一台机器时直接进入 SSH。多台时按提示选择。也可以运行 `colab-setup`，选择「会话管理」，输入机器编号。网页保持连接即可，无需重启运行时。
+
+`colab sessions` 中的 `[?]` 表示这台机器还没有本地会话名。选中后，脚本使用当前登录账号返回的连接信息，在 [Colab CLI 的本机会话文件](https://github.com/googlecolab/google-colab-cli/blob/main/docs/01_session_management.md) 中登记机器。例如一台 L4 通常会显示为 `[l4]`。遇到重名时，新名称会带有机器地址的末尾字符。会话文件包含连接凭据，请勿分享或提交到仓库。
+
+**以 L4 为例**，下面的命令按需选择一条。要从 SSH 回到 Mac，先输入 `exit`。也可以直接选择 Hermes 或 Telegram，脚本会在首次连接时登记机器。
+
+```bash
+colab-setup --connect --session l4      # 只登录这台机器
+colab-setup --session l4 --hermes       # 安装或启动 Hermes
+colab-setup --session l4 --telegram-setup  # 设置机器人权限并启动
+```
+
+如果列表里没有网页上的机器，请先用 `colab whoami` 确认 Mac 和网页使用同一账号，再运行 `colab sessions`。如果登记失败，脚本会保留原机器。此功能已在 Google Colab CLI 0.8.1 上验证，依赖该版本的本地会话存储接口。
+
 ### 选择和切换 GPU
 
 `--drive` 会启动 Hermes。首次使用会创建备份，以后从同一 Google Drive 中恢复所选智能体缺少的文件。只用 Hermes 时，把表中的 `--drive` 换成 `--hermes`，例如 `colab-setup --gpu H100 --hermes`。
@@ -289,7 +311,7 @@ bash google-colab/setup.sh
 
 配置界面默认是中文。`--lang en` 改成英文。
 
-选「会话管理」时，已经有机器会先问连接、终止，还是新开。一台机器直接回车就是连接。`k` 终止一台，`a` 全部终止，终止前会再确认一次，因为磁盘会清空。
+选「会话管理」时，已经有机器会先问连接、终止，还是新开。一台机器直接回车就是连接。多台时输入编号连接，直接回车退出。`k` 终止一台，`a` 全部终止，终止前会再确认一次，因为磁盘会清空。
 
 新开时先选显卡。每一项标着每小时扣掉的计算单元。A100 标准版和高内存版分开列出。机器开出来之后，再按实际显卡列模型。第一项是默认模型，直接回车就装它。
 
@@ -366,7 +388,7 @@ python3 -m unittest -v test_alloc test_hermes test_drive test_telegram
 
 ## 常用命令
 
-会话名就是显卡小写：`t4`、`l4`、`a100`、`g4`、`h100`。
+脚本默认用显卡型号的小写形式命名会话，如 `t4`、`l4`、`a100`、`g4`、`h100`。具体名称以 `colab sessions` 为准。看到 `[?]` 时，可先运行 `colab-setup --connect`。
 
 ```bash
 colab ssh -s a100

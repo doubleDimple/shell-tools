@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-# 用 Colab 公开接口申请显卡。
+# 用 Colab CLI 登记已有会话，或用公开接口申请显卡。
 # operations.wait 只等待当前操作。已经以 NO_RUNTIMES 结束的申请需要重新提交。
 import argparse
+import json
 import os
 import subprocess
 import sys
@@ -212,6 +213,72 @@ def tunnel_endpoint(url):
     return ""
 
 
+def attach(endpoint, name, lang):
+    """Register one listed runtime locally. Never allocate or delete a VM."""
+
+    def fail(zh, en):
+        print("[colab] " + (en if lang == "en" else zh), file=sys.stderr)
+        return 1
+
+    if not endpoint or not name or name == "?":
+        return fail("缺少会话地址或名称。", "Missing endpoint or session name.")
+    try:
+        from colab_cli.common import state
+        from colab_cli.state import SessionState
+
+        # 使用与 colab sessions 相同的 API。按完整地址匹配，不能按显示顺序或卡型猜测。
+        mode = os.environ.get("COLAB_CLI_PUBLIC_API", "").strip().lower()
+        if mode:
+            state.use_public_api = mode in ("1", "true", "yes", "on")
+        assignment = next((a for a in state.client.list_assignments() if a.endpoint == endpoint), None)
+        if assignment is None:
+            return fail(
+                "所选机器已不在当前账号的会话列表中，请重新选择。",
+                "The selected VM is no longer listed for this account. Select it again.",
+            )
+        proxy = assignment.runtime_proxy_info
+        if not proxy or not proxy.token or not proxy.url.startswith("https://") or proxy.token_expires_in_seconds <= 0:
+            return fail(
+                "Colab 暂未返回有效的连接信息，请等机器就绪后重试。",
+                "Colab has not returned usable connection details. Retry when the VM is ready.",
+            )
+        session = SessionState(
+            name=name,
+            endpoint=endpoint,
+            url=proxy.url,
+            token=proxy.token,
+            token_expires_at=proxy.expires_at(),
+            accelerator=assignment.accelerator.value,
+            variant=assignment.variant.name,
+            machine_shape=assignment.machine_shape.name,
+        )
+        # CLI 的 add 会覆盖同名记录。用它的写锁把冲突检查和保存放在一起。
+        store = state.store
+        with store._lock_exclusive() as handle:
+            sessions = store._load_raw(handle)
+            # CLI 也会将无法解析的配置当作空列表返回。保留原文件供用户恢复。
+            if not sessions:
+                handle.seek(0)
+                if json.loads(handle.read().strip() or "{}") != {}:
+                    return fail("本机会话文件格式异常，已保留原文件。", "Invalid session file. No changes made.")
+            if name in sessions and sessions[name].endpoint == endpoint:
+                return 0
+            if name in sessions or any(s.endpoint == endpoint for s in sessions.values()):
+                return fail(
+                    "本机会话列表已变化，请用 colab sessions 核对后重试。",
+                    "The local session list changed. Check colab sessions and retry.",
+                )
+            sessions[name] = session
+            store._save_raw(handle, sessions)
+        return 0
+    except Exception:  # noqa: BLE001
+        # SDK 异常可能包含整条响应，不能把代理令牌写入日志。
+        return fail(
+            "无法登记已有会话，请检查 colab sessions、CLI 版本和本机配置目录权限。",
+            "Could not register the VM. Check colab sessions, CLI version and local config permissions.",
+        )
+
+
 def explain_setup(project, lang):
     if lang == "en":
         say("[colab] T4 is the only GPU the old allocation interface can open.")
@@ -318,13 +385,16 @@ def create(gpu, session_name, high_mem, project, lang):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=("new", "specs"))
+    parser.add_argument("command", choices=("new", "specs", "attach"))
+    parser.add_argument("--endpoint", default="")
     parser.add_argument("--gpu", default="T4")
     parser.add_argument("--session", default="")
     parser.add_argument("--high-mem", action="store_true")
     parser.add_argument("--project", default="")
     parser.add_argument("--lang", default=os.environ.get("UI_LANG", "zh"))
     args = parser.parse_args()
+    if args.command == "attach":
+        return attach(args.endpoint, args.session, args.lang)
     project = resolve_project(args.project)
     if not project:
         explain_setup("", args.lang)

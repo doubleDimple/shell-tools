@@ -47,6 +47,11 @@ case "$1" in
         tar -tzf "$4" >"$TMPDIR/files"
         ;;
     ssh)
+        if [[ "$#" == 3 && "$2" == -s ]]; then
+            grep -Fq "[$3] " "$TMPDIR/sessions" || exit 55
+            echo "$3" >"$TMPDIR/connected"
+            exit 0
+        fi
         [[ "$3" == a100 && "$4" == -- ]] || exit 34
         shift 4
         [[ "$1" == bash && "$2" == -c && "$4" == colab-agent ]] || exit 35
@@ -58,8 +63,18 @@ esac
 EOF
 cat > "$tmp/python3" <<'EOF'
 #!/bin/bash
-if [[ "${1##*/}" == menu.py ]]; then exec "$REAL_PYTHON" "$@"; fi
+if [[ "${1##*/}" == menu.py || "$1" == - ]]; then exec "$REAL_PYTHON" "$@"; fi
 if [[ "${1##*/}" == alloc.py ]]; then
+    if [[ "$2" == attach ]]; then
+        [[ "$3" == --endpoint && "$5" == --session && "$7" == --lang ]] || exit 50
+        echo attach >>"$TMPDIR/actions"
+        echo "$4 $6" >"$TMPDIR/attachment"
+        [[ "${FAIL_ATTACH:-}" != 1 ]] || exit 51
+        grep -Fq "[?] $4 |" "$TMPDIR/sessions" || exit 52
+        sed "s/^\\[?\\] $4 |/[$6] $4 |/" "$TMPDIR/sessions" >"$TMPDIR/updated"
+        mv "$TMPDIR/updated" "$TMPDIR/sessions"
+        exit 0
+    fi
     [[ "$2 $3 $4 $5 $6" == "new --gpu A100 --session a100" ]] || exit 38
     echo allocated >> "$TMPDIR/actions"
     shape=Standard
@@ -113,13 +128,17 @@ check_status 2 --drive --drive-backup
 check_status 2 --drive-restore --gpu A100
 check_status 2 --drive-backup --telegram
 check_status 2 --drive --profile ../bad
+check_status 2 --connect --gpu L4
+check_status 2 --session l4 --connect --telegram-setup
+check_status 2 --connect --model qwen3:14b
 # macOS Bash 3.2 在 UTF-8 环境下可能把紧邻变量的中文标点当作变量名的一部分。
 utf8_locale=C.UTF-8
 if [[ "$OSTYPE" == darwin* ]]; then utf8_locale=en_US.UTF-8; fi
 LC_ALL="$utf8_locale" check_status 1 --gpu UNKNOWN --hermes --lang zh
 grep -Fq 'UNKNOWN（可选' "$tmp/log"
 [[ ! -e "$tmp/actions" ]]
-: >"$tmp/sessions"
+echo '[colab] No active sessions found on server.' >"$tmp/sessions"
+check_status 1 --connect
 LC_ALL="$utf8_locale" check_status 1 --session a100 --telegram-setup --lang zh
 grep -Fq '当前没有运行中的机器' "$tmp/log"
 grep -Fq -- '--gpu A100' "$tmp/log"
@@ -134,6 +153,68 @@ grep -Fq '会话 h100。' "$tmp/log"
 LC_ALL="$utf8_locale" check_status 1 --session h100 --telegram-setup --lang en
 grep -Fq 'named h100. Check colab sessions.' "$tmp/log"
 if grep -Eq '^(allocated|new|stop|ssh|upload|drivemount)$' "$tmp/actions"; then exit 1; fi
+
+# 网页端开的机器只在选中后登记。已登记的会话可重复连接，失败时不另开或更换机器。
+web_l4='[?] gpu-l4-test | Hardware: L4 | Shape: Standard | Variant: GPU'
+printf '%s\n' '[colab] Pruned 1 stale local session(s).' "$web_l4" >"$tmp/sessions"
+check_status 1 --connect --session a100
+if grep -q '^attach$' "$tmp/actions"; then exit 1; fi
+FAIL_ATTACH=1 check_status 1 --connect
+FAIL_ATTACH=1 check_status 1 --gpu L4 --hermes
+if grep -Eq '^(allocated|new|stop|ssh|upload|drivemount)$' "$tmp/actions"; then exit 1; fi
+: >"$tmp/actions"
+check_status 0 --connect
+grep -qx 'gpu-l4-test l4' "$tmp/attachment"
+grep -qx l4 "$tmp/connected"
+check_status 0 --session l4 --connect
+[[ $(grep -c '^attach$' "$tmp/actions") == 1 ]]
+if grep -Eq '^(allocated|new|stop|upload|download|drivemount)$' "$tmp/actions"; then exit 1; fi
+printf '%s\n' "$web_l4" "${web_l4/test/next}" >"$tmp/sessions"
+: >"$tmp/actions"
+check_status 1 --connect
+check_status 1 --gpu L4 --hermes
+if grep -Eq '^(allocated|new|stop|ssh|attach|upload)$' "$tmp/actions"; then exit 1; fi
+check_status 0 --connect --session gpu-l4-next
+grep -q '^gpu-l4-next l4-' "$tmp/attachment"
+grep -Fq '[?] gpu-l4-test ' "$tmp/sessions"
+check_status 1 --gpu L4 --hermes
+grep -Fq '[?] gpu-l4-test ' "$tmp/sessions"
+echo '[l4] existing | Hardware: L4 | Shape: Standard | Variant: GPU' >"$tmp/sessions"
+echo "$web_l4" >>"$tmp/sessions"
+: >"$tmp/actions"
+check_status 0 --connect --session l4
+if grep -q '^attach$' "$tmp/actions"; then exit 1; fi
+# 模拟终端里的「会话管理」回车连接。选择退出时不能登记或新开机器。
+echo "$web_l4" >"$tmp/sessions"
+"$real_python" - <<'PY'
+import os, pty, subprocess
+from pathlib import Path
+root = Path(os.environ["TMPDIR"])
+for keys, connect in ((b"3\n0\n", False), (b"3\n\n", True)):
+    master, slave = pty.openpty()
+    try:
+        (root / "actions").write_text("")
+        os.write(master, keys)
+        result = subprocess.run(["bash", "setup.sh"], stdin=slave, capture_output=True, timeout=15)
+    finally:
+        os.close(slave)
+        os.close(master)
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert "连接时登记到本机" in result.stdout.decode()
+    actions = (root / "actions").read_text().splitlines()
+    assert ("attach" in actions) == connect and ("ssh" in actions) == connect, actions
+    assert not {"stop", "new", "allocated", "upload"}.intersection(actions), actions
+assert (root / "connected").read_text().strip() == "l4"
+PY
+: >"$tmp/actions"
+web_a100='[?] gpu-a100-test | Hardware: A100 | Shape: Standard | Variant: GPU'
+echo "$web_a100" >"$tmp/sessions"
+check_status 0 --session a100 --telegram-setup
+grep -qx 'gpu-a100-test a100' "$tmp/attachment"
+grep -qx -- '--lang zh --telegram-setup' "$tmp/received"
+echo "$web_a100" >"$tmp/sessions"
+check_status 0 --gpu A100 --hermes
+if grep -Eq '^(allocated|new|stop)$' "$tmp/actions"; then exit 1; fi
 check_status 0 --hermes --no-launch --lang en --profile coder --model qwen3.5:35b
 grep -qx -- '--lang en --model qwen3.5:35b --profile coder --no-launch' "$tmp/received"
 for f in menu.py hermes_colab.py hermes_drive.py telegram_roles.py remote-init.sh hermes.sh; do
@@ -248,7 +329,7 @@ assert "stop" not in (root / "actions").read_text().splitlines()
 PY
 
 # 普通模型按实测显存筛选。模拟上传失败，让测试停在选完模型这一步。
-echo '[a100] local | Hardware: A100 | Shape: High-RAM | Variant: GPU' >"$tmp/sessions"
+echo '[?] gpu-init | Hardware: A100 | Shape: High-RAM | Variant: GPU' >"$tmp/sessions"
 for mem in 40960 81920 unknown; do
     status=0
     MOCK_VRAM="$mem" FAIL_UPLOAD=1 bash init.sh --session a100 --all </dev/null >"$tmp/log" 2>&1 || status=$?
@@ -260,6 +341,7 @@ for mem in 40960 81920 unknown; do
         exit 1
     fi
 done
+grep -qx 'gpu-init a100' "$tmp/attachment"
 grep -q '无法读取 A100' "$tmp/log"
 
 # 不允许 GPU 传回的模型标签在本机执行。

@@ -1,12 +1,100 @@
-"""Offline checks for the Colab public API allocation flow."""
+"""Offline checks for Colab allocation and local registration."""
 
 import io
 import sys
 import unittest
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import alloc
+
+
+class AttachTests(unittest.TestCase):
+    def setUp(self):
+        self.proxy = SimpleNamespace(
+            token="sensitive-token",
+            url="https://example.org/runtime",
+            token_expires_in_seconds=3600,
+            expires_at=Mock(return_value="expiry"),
+        )
+        self.vm = SimpleNamespace(
+            endpoint="web-123",
+            runtime_proxy_info=self.proxy,
+            accelerator=SimpleNamespace(value="A100"),
+            variant=SimpleNamespace(name="GPU"),
+            machine_shape=SimpleNamespace(name="HIGH_RAM"),
+        )
+        self.state = Mock()
+        self.state.client.list_assignments.return_value = [self.vm]
+        self.store = self.state.store
+        self.store._lock_exclusive.return_value = nullcontext(io.StringIO())
+        self.store._load_raw.return_value = {}
+
+    def attach(self):
+        output = io.StringIO()
+        modules = {
+            "colab_cli.common": SimpleNamespace(state=self.state),
+            "colab_cli.state": SimpleNamespace(SessionState=SimpleNamespace),
+        }
+        with (
+            patch.dict(sys.modules, modules),
+            patch.object(sys, "argv", ["alloc.py", "attach", "--session", "a100", "--endpoint", "web-123"]),
+            patch.object(alloc, "resolve_project") as project,
+            patch.object(alloc, "create") as create,
+            patch.object(alloc, "delete_runtime") as delete,
+            redirect_stdout(output),
+            redirect_stderr(output),
+        ):
+            status = alloc.main()
+        for operation in (project, create, delete):
+            operation.assert_not_called()
+        self.assertNotIn("sensitive-token", output.getvalue())
+        self.assertNotIn("https://example.org", output.getvalue())
+        return status
+
+    def test_registers_exact_vm_and_preserves_existing_sessions(self):
+        saved = {"l4": SimpleNamespace(endpoint="other")}
+        self.store._load_raw.return_value = saved
+        self.assertEqual(self.attach(), 0)
+        self.store._save_raw.assert_called_once()
+        self.assertEqual(saved["l4"].endpoint, "other")
+        self.assertEqual(
+            vars(saved["a100"]),
+            {
+                "endpoint": "web-123",
+                "name": "a100",
+                "token": self.proxy.token,
+                "url": self.proxy.url,
+                "token_expires_at": "expiry",
+                "variant": "GPU",
+                "accelerator": "A100",
+                "machine_shape": "HIGH_RAM",
+            },
+        )
+        self.assertEqual(self.attach(), 0)
+        self.store._save_raw.assert_called_once()
+
+    def test_stale_endpoint_and_missing_connection(self):
+        self.vm.endpoint = "replacement"
+        self.assertEqual(self.attach(), 1)
+        self.vm.endpoint = "web-123"
+        self.proxy.token_expires_in_seconds = 0
+        self.assertEqual(self.attach(), 1)
+        self.vm.runtime_proxy_info = None
+        self.assertEqual(self.attach(), 1)
+        self.state.client.list_assignments.side_effect = RuntimeError("sensitive-token")
+        self.assertEqual(self.attach(), 1)
+        self.store._save_raw.assert_not_called()
+
+    def test_does_not_clobber_existing_names_endpoints_or_invalid_store(self):
+        for name, endpoint in (("a100", "other"), ("running", "web-123")):
+            self.store._load_raw.return_value = {name: SimpleNamespace(endpoint=endpoint)}
+            self.assertEqual(self.attach(), 1)
+        self.store._load_raw.return_value = {}
+        self.store._lock_exclusive.return_value = nullcontext(io.StringIO("invalid data"))
+        self.assertEqual(self.attach(), 1)
+        self.store._save_raw.assert_not_called()
 
 
 class AllocationTests(unittest.TestCase):
