@@ -2,7 +2,7 @@
 
 在本机开一台 Google Colab GPU，装上 Ollama 和选中的开源模型。登录后自己聊天，或者用这台机器改本机项目里的代码。
 
-机器没有公网地址。大约 24 小时会被回收，磁盘一起清空。同一个 `setup.sh` 会自己判断是在 GPU 上还是在外面的电脑上，再用面板选择装模型、装 Hermes，或装简单聊天机器人。空闲也按小时扣计算单元，不用就 `colab stop`。
+机器没有公网地址。大约 24 小时会被回收，磁盘一起清空。同一个 `setup.sh` 会自己判断是在 GPU 上还是在外面的电脑上，再用配置界面选择模型和聊天机器人。机器人只把消息转给模型。空闲也按小时扣计算单元，不用就 `colab stop`。
 
 ## 这台机器能做什么
 
@@ -64,7 +64,7 @@ bash google-colab/setup.sh
 
 脚本先看自己跑在哪。在 Colab GPU 上（Linux，有 `/content`，并且有显卡或 Colab 的标记）直接打开配置界面。在 Mac 或其他电脑上，也是同一个界面，配置写到正在运行的 GPU 上。带 `--gpu`、`--model` 或 `--all` 时跳过界面，按参数安装。
 
-界面和 Hermes 的 `hermes setup` 一样：方向键移动，回车确认，`q` 返回。快速配置只做两件事：选本机 Ollama 模型，填写 Telegram token。还没有 GPU 时，第一项是开机并安装模型。
+界面用方向键移动，回车确认，`q` 返回。推荐项是快速配置：选这台机器上的 Ollama 模型，再填聊天机器人。机器人只把消息转给模型。Telegram 只填 token。还没有 GPU 时，第一项是开机并安装模型。
 
 外面的电脑上，没有 `colab` 命令会自动安装到 `~/.local/bin/colab`。已经安装了就检查是否登录；没登录就走 Colab 自己的授权：终端里给出链接，用浏览器登录后把授权码粘贴回来。
 
@@ -113,22 +113,20 @@ colab-code --tunnel
 
 接口是 `http://127.0.0.1:11434/v1`。这个窗口不要关。模型名是安装时生成的编程模型，例如 `qwen3-32b-code`。
 
-## 手机上的 Hermes 智能体
+## 手机上的聊天机器人
 
-在配置界面里选「快速配置」。Telegram 上装的是 Nous Research 的 Hermes Agent，也就是爱马仕那种智能体：能在虚拟机上执行命令、读写文件、记住这次会话里做过的事。模型用这台机器上的 Ollama。只填 `TG_BOT_TOKEN`，不用填用户 ID。问 token 时输入不显示。机器上已经有 `/root/colab-bot.env` 就直接安装。
+在配置界面里选「快速配置」。装上的机器人只把 Telegram 或企业微信的消息转给这台机器上的 Ollama 模型。Telegram 只填 `TG_BOT_TOKEN`，不用填用户 ID。允许名单留空时，谁私聊都回复。问 token 时输入不显示。机器上已经有 `/root/colab-bot.env` 就直接安装。
 
 先装好模型。也可以自己写好配置后，在虚拟机里运行：
 
 ```bash
 colab ssh -s a100
-bash <(curl -fsSL https://raw.githubusercontent.com/doubleDimple/shell-tools/master/google-colab/hermes.sh) --daemon
+bash <(curl -fsSL https://raw.githubusercontent.com/doubleDimple/shell-tools/master/google-colab/bot.sh) --daemon
 ```
 
-Hermes 要求上下文至少 64000。脚本会用这个长度重启 Ollama。A100 40GB 跑 `qwen3:32b` 可能不够，放不下就改 `OLLAMA_MODEL=qwen3:14b`。谁知道这个机器人用户名，谁都能让它在虚拟机上执行命令。不要和简单聊天机器人同时占用同一个 token。机器回收后 Hermes 和记忆一起清掉，要重新运行。
+企业微信：工作台 → 智能机器人 → API 模式 → 使用长连接，把 BotID 和 Secret 写进同一个配置文件。允许名单留空时只回 userid，不调用模型。个人微信没有这种官方接口。
 
-简单聊天机器人只把消息转给模型。企业微信走这条：工作台 → 智能机器人 → API 模式 → 使用长连接，把 BotID 和 Secret 写进同一个配置文件。允许名单留空时只回 userid，不调用模型。个人微信没有这种官方接口。
-
-配置示例在 `bot.env.example`。填好的 `/root/colab-bot.env` 不要提交。机器人开着，计算单元也继续扣。
+配置示例在 `bot.env.example`。填好的 `/root/colab-bot.env` 不要提交。机器人开着，计算单元也继续扣。机器回收后要重新运行。
 
 ## 常用命令
 
