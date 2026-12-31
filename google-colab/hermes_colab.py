@@ -394,13 +394,15 @@ def select_profile(requested, interactive, archived=()):
     return name, profiles[name]
 
 
-def telegram_settings(home, legacy, edit=False):
+def telegram_settings(home, legacy, edit=False, *, prepared=False):
     saved = env_values(home / ".env")
     tty = sys.stdin.isatty()
     if edit and not tty:
         raise SetupError(tr("请在交互终端设置权限", "Use a terminal to edit permissions"))
-    token = os.getenv("TG_BOT_TOKEN") or legacy.get("TG_BOT_TOKEN") or saved.get("TELEGRAM_BOT_TOKEN", "")
-    if tty and not token:
+    token = saved.get("TELEGRAM_BOT_TOKEN", "")
+    if not prepared:
+        token = os.getenv("TG_BOT_TOKEN") or legacy.get("TG_BOT_TOKEN") or token
+    if tty and not token and not prepared:
         token = getpass.getpass("TG_BOT_TOKEN > ").strip()
     if not re.fullmatch(r"[1-9][0-9]{0,15}:[A-Za-z0-9_-]+", token):
         raise SetupError(tr("请在 GPU 上设置有效的 TG_BOT_TOKEN", "Set a valid TG_BOT_TOKEN on the VM"))
@@ -412,6 +414,10 @@ def telegram_settings(home, legacy, edit=False):
         if not isinstance(current, dict) or current.get("profile") != profile:
             raise SetupError(tr("此机器人已绑定其他智能体或配置损坏", "Bot already bound or invalid policy"))
         admin, users, groups = (current.get(k, "") for k in ("admin", "users", "groups"))
+    elif prepared:
+        raise SetupError(
+            tr("请先用 --telegram-setup 设置权限", "Configure access with --telegram-setup first")
+        )
     else:
         # 旧名单没有角色信息。多个 ID 时必须由操作者指定唯一管理员，不能按顺序提权。
         old = (
@@ -433,8 +439,8 @@ def telegram_settings(home, legacy, edit=False):
     if edit or (tty and not admin):
         info(
             tr(
-                "仅管理员私聊能用 Hermes 工具。群内所有人仅可 @ 机器人问答。",
-                "Only the admin's DM gets Hermes tools. Groups get mention-only Q&A.",
+                "管理员私聊或在已开放群 @ 机器人可用 Hermes 工具，群内结果公开。群 ID 可稍后用 /id@机器人用户名 设置。",
+                "The admin can use tools in DMs and by @mention in enabled groups. Group results are visible to members. Use /id@botname to add groups later.",
             )
         )
         info(
@@ -451,7 +457,11 @@ def telegram_settings(home, legacy, edit=False):
         admin = prompt(tr("管理员个人 ID（仅一人）", "Admin user ID (one)"), admin)
         users = prompt(tr("只问答的私聊用户 ID（可空）", "DM chat-only IDs (optional)"), users)
         groups = prompt(
-            tr("允许 @ 问答的群 ID（负数，可空）", "Group IDs for Q&A (negative, optional)"), groups
+            tr(
+                "开放问答和管理员任务的群 ID（负数，可空）",
+                "Group IDs for Q&A and admin tasks (negative, optional)",
+            ),
+            groups,
         )
 
     try:
@@ -493,7 +503,7 @@ def telegram_settings(home, legacy, edit=False):
 
 
 def telegram_env(settings):
-    # 原生 Hermes 不接收任何问答用户或群授权。正数的个人 ID 不匹配任何群的负 ID。
+    # 群任务由插件校验发送者和群后单独提交。原生入口不向整群授权，插件未加载也不能放行群消息。
     return {
         "TELEGRAM_BOT_TOKEN": settings["token"],
         "TELEGRAM_ALLOWED_USERS": settings["admin"],
@@ -548,6 +558,17 @@ def save_roles(home, config, settings, alias, yaml):
         raise SetupError(f"Check symlink {path.parent}")
     path.parent.mkdir(exist_ok=True, mode=0o700)
     policy = {key: settings[key] for key in ("admin", "users", "groups", "profile")}
+    # 同一机器人重启时保留管理员在手机上设置的提醒。管理员变更后由新管理员选择是否开启。
+    previous = json.loads(read_text(path) or "{}")
+    if (
+        isinstance(previous, dict)
+        and previous.get("admin") == policy["admin"]
+        and previous.get("profile") == policy["profile"]
+    ):
+        if minutes := telegram_roles.idle_minutes(previous):
+            policy["idle_minutes"] = minutes
+        if previous.get("hourly") is False:
+            policy["hourly"] = False
     write_private(path, json.dumps({**policy, "model": alias}) + "\n")
 
 
@@ -652,7 +673,7 @@ def configure(home, alias, telegram, base=None):
     write_private(path, yaml.safe_dump(config, allow_unicode=True, sort_keys=False))
 
 
-def start_gateway(profile, telegram):
+def start_gateway(profile, telegram, *, foreground=False):
     log = ROOT / "logs" / "colab-gateway.log"
     log.parent.mkdir(parents=True, exist_ok=True)
     state_path = ROOT / "gateway_state.json"
@@ -675,7 +696,7 @@ def start_gateway(profile, telegram):
             stdin=subprocess.DEVNULL,
             stdout=handle,
             stderr=subprocess.STDOUT,
-            start_new_session=True,
+            start_new_session=not foreground,
         )
     try:
         for _ in range(90):
@@ -699,10 +720,23 @@ def start_gateway(profile, telegram):
                         )
                     write_private(pid_path, f"{process.pid}\n")
                     info(tr(f"Telegram 已连接，日志 {log}", f"Telegram connected, log {log}"))
+                    count = len(telegram["groups"].split(",")) if telegram.get("groups") else 0
                     info(
                         tr(
-                            "管理员请私聊。群内 @ 仅问答。用 /id@机器人用户名 私下获取群 ID。",
-                            "Admin tools in DM only. Use /id@botname in a group to get its ID privately.",
+                            f"已开放 {count} 个群。仅管理员可以私聊或在这些群里 @ 机器人使用工具，群内结果公开。",
+                            f"Enabled groups: {count}. Only the admin can use tools via DM or @mention in these groups. Group results are visible to members.",
+                        )
+                    )
+                    info(
+                        tr(
+                            "管理员先私聊 /start，再在群里发 /id@机器人用户名，私聊确认后用 /ask@机器人用户名 你好 测试。",
+                            "DM /start as the admin, send /id@botname in the group, confirm in DM, then try /ask@botname hi.",
+                        )
+                    )
+                    info(
+                        tr(
+                            "管理员私聊 /uptime 查看开机时长和每小时提醒，/uptime off 关闭提醒。",
+                            "DM /uptime for VM uptime and hourly reminders, /uptime off to disable them.",
                         )
                     )
                     return process
@@ -740,17 +774,30 @@ def periodic_backup(backup):
 
 
 def run_cli_with_drive(command, backup):
-    child = subprocess.Popen(command, cwd=WORKSPACE)
+    wait_in_foreground(subprocess.Popen(command, cwd=WORKSPACE), backup)
+
+
+def wait_in_foreground(child, backup, *, gateway=False):
     while True:
         try:
-            status = child.wait(timeout=BACKUP_INTERVAL)
+            status = child.wait(timeout=BACKUP_INTERVAL if backup else None)
             break
         except subprocess.TimeoutExpired:
             periodic_backup(backup)
         except KeyboardInterrupt:
-            # CLI 和父进程共用前台终端，让 Hermes 自己处理 Ctrl+C。
-            continue
-    save_drive(backup)
+            if not gateway:
+                # CLI 和父进程共用前台终端，让 Hermes 自己处理 Ctrl+C。
+                continue
+            child.terminate()
+            try:
+                child.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+            status = 130
+            break
+    if backup:
+        save_drive(backup)
     if status:
         raise SystemExit(status if status > 0 else 128 - status)
 
@@ -773,6 +820,40 @@ def watch_gateway(backup, pid):
                 periodic_backup(backup)
         finally:
             os._exit(0)
+
+
+def run_gateway(profile, telegram, backup, foreground):
+    # 让每个 profile 只读取自己的凭据，避免把命名智能体的 token 传给默认智能体。
+    os.environ.update(TELEGRAM_ALLOW_ALL_USERS="false", GATEWAY_ALLOW_ALL_USERS="false")
+    for key in telegram_env(telegram):
+        os.environ.pop(key, None)
+    for key in (
+        "TG_BOT_TOKEN",
+        "TG_ADMIN_ID",
+        "TG_ALLOWED_IDS",
+        "TG_USER_IDS",
+        "TG_GROUP_IDS",
+        "TG_CHAT_GROUP_IDS",
+    ):
+        os.environ.pop(key, None)
+    gateway = start_gateway(profile, telegram, foreground=foreground)
+    if foreground:
+        info(
+            tr(
+                "正在前台运行网关。Colab 仍有时长和额度限制。可另开 SSH 运行 hermes -p default gateway stop。",
+                "Gateway running in foreground. Runtime limits still apply. Use hermes -p default gateway stop over SSH.",
+            )
+        )
+        wait_in_foreground(gateway, backup, gateway=True)
+    elif backup:
+        watch_gateway(backup, gateway.pid)
+    if not foreground:
+        info(
+            tr(
+                "网关已在虚拟机后台运行，可以关闭 Mac。管理员可私聊 /idle 10 开启空闲提醒。Colab 仍可能回收机器。",
+                "The gateway runs on the VM independently of your Mac. DM /idle 10 for idle notices. Colab limits still apply.",
+            )
+        )
 
 
 def main():
@@ -804,9 +885,17 @@ def main():
     mode.add_argument("--telegram", "--daemon", action="store_true", help="启动 Telegram / start gateway")
     mode.add_argument("--telegram-setup", action="store_true", help="编辑权限并启动 / edit roles and start")
     mode.add_argument("--no-launch", action="store_true", help="配置后退出 / configure only")
+    parser.add_argument(
+        "--foreground", action="store_true", help="前台运行 Telegram / run Telegram in foreground"
+    )
+    parser.add_argument("--gateway-stage", choices=("prepare", "run"), help=argparse.SUPPRESS)
     args = parser.parse_args()
     args.telegram = args.telegram or args.telegram_setup
     LANG = args.lang
+    if args.foreground and not args.telegram:
+        parser.error("use --foreground with --telegram or --telegram-setup")
+    if args.gateway_stage and not args.foreground:
+        parser.error("--gateway-stage requires --foreground")
     if not WORKSPACE.is_dir() or sys.platform != "linux":
         raise SetupError(
             tr(
@@ -829,6 +918,11 @@ def main():
     if args.drive:
         info(tr(f"Google Drive · 智能体 {profile}", f"Google Drive · profile {profile}"))
         backup = hermes_drive.DriveBackup(mount, profile, home, load_yaml())
+    if args.gateway_stage == "run":
+        # SSH 阶段已恢复和验证模型。内核没有交互终端，只使用该智能体已保存的权限。
+        telegram = telegram_settings(home, env_values(BOT_ENV), prepared=True)
+        return run_gateway(profile, telegram, backup, True)
+    if backup:
         if args.drive == "backup":
             save_drive(backup)
             return
@@ -877,13 +971,6 @@ def main():
     configure(home, alias, telegram, tag)
     if backup:
         save_drive(backup)
-    # 让每个 profile 只读取自己的凭据，避免把命名智能体的 token 传给默认智能体。
-    os.environ.update(TELEGRAM_ALLOW_ALL_USERS="false", GATEWAY_ALLOW_ALL_USERS="false")
-    if telegram:
-        for key in telegram_env(telegram):
-            os.environ.pop(key, None)
-        for key in ("TG_BOT_TOKEN", "TG_ADMIN_ID", "TG_ALLOWED_IDS", "TG_USER_IDS", "TG_GROUP_IDS"):
-            os.environ.pop(key, None)
     command = ["hermes", "-p", profile, "--cli"]
     print(f"\n  ✓ {profile}  ·  {tag}  ·  {CONTEXT}  ·  {WORKSPACE}")
     if backup:
@@ -894,10 +981,11 @@ def main():
     else:
         info(tr("在 GPU 上再次进入", "Reopen on the GPU") + "   " + " ".join(command))
     if args.telegram:
-        gateway = start_gateway(profile, telegram)
-        if backup:
-            watch_gateway(backup, gateway.pid)
-    elif not args.no_launch and sys.stdin.isatty() and sys.stdout.isatty():
+        if args.gateway_stage != "prepare":
+            run_gateway(profile, telegram, backup, args.foreground)
+        return
+    os.environ.update(TELEGRAM_ALLOW_ALL_USERS="false", GATEWAY_ALLOW_ALL_USERS="false")
+    if not args.no_launch and sys.stdin.isatty() and sys.stdout.isatty():
         if backup:
             info(tr("每 60 秒检查变更，正常退出时再备份一次", "Auto-save every 60s and on normal exit"))
             return run_cli_with_drive(command, backup)

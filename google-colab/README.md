@@ -4,6 +4,8 @@
 
 ## 快速上手
 
+**查命令**可以直接运行 `colab-setup --help` 或 `colab-setup -h`。速查表按 GPU 型号列出开机配置 Telegram、修改已有机器的权限、复用已保存权限的完整命令，也包含开启群问答、备份和关机步骤。查看帮助无需登录，不会申请机器。
+
 **在 Mac 上**，已[配置快捷命令](#在-mac-上配置快捷命令)的用户可在任意目录运行 `colab-setup` 打开控制台。尚未配置时，在仓库根目录把下文的 `colab-setup` 换成 `bash google-colab/setup.sh` 即可。首次登录或挂载网盘时按提示完成 Google 授权。
 
 例如，申请或复用 A100，启动 Hermes 并自动备份。
@@ -184,19 +186,22 @@ drive.mount("/content/drive")
 - 保存 [长期记忆和人设](https://hermesagent.com/docs/user-guide/which-file-does-what)（`memories/MEMORY.md`、`memories/USER.md`、`SOUL.md`）、[本地技能](https://hermesagent.com/docs/user-guide/features/skills)及其辅助文件，以及记忆、显示、上下文压缩、终端超时等常用偏好。
 - 跳过 `.env`、`auth.json`、常见密钥文件、符号链接、聊天数据库、日志、定时任务、模型权重和 `/content` 下的项目。模型按新机器重新配置。Telegram 等凭据需要重新提供。
 - 备份是普通 ZIP，记忆或技能正文里手写的秘密也会被保存。不要分享备份目录，恢复前请确保来源可信。单份最多 4096 个文件、压缩前 64 MiB。
-- `--telegram --drive` 在网关运行时定时备份，错误日志在 `~/.hermes/logs/colab-drive.log`。`--no-launch --drive` 只恢复和保存一次。直接运行 `hermes --cli` 不会启动定时备份。
+- `--telegram --drive` 在网关运行时定时备份，错误日志在 `~/.hermes/logs/colab-drive.log`。加 `--foreground` 时备份错误显示在前台，网关正常退出时会再保存一次。`--no-launch --drive` 只恢复和保存一次。直接运行 `hermes --cli` 不会启动定时备份。
 - 同一智能体建议一次只在一台机器上使用。突然回收可能丢掉尚未同步的最新改动。主动关机前退出 Hermes，确认网盘里有最新 ZIP。若最新 ZIP 校验失败，先将它移到其他目录，再运行 `--drive-restore` 从上一份备份补齐缺失文件。
 
 ### Telegram 管理员和普通用户
 
-一个机器人对应一个智能体。只有**唯一管理员本人的 Telegram 私聊**进入 Hermes，保留 Hermes 的工具权限和操作确认。普通问答直接调用这台 GPU 的 Ollama，不传工具、聊天历史、记忆、文件或被引用消息，不把回答交给 Hermes 执行。
+一个机器人对应一个智能体。**只有脚本里配置的唯一管理员**可以用 Hermes 工具。管理员可以私聊，也可以在已开启的群里明确 @ 机器人执行任务。两种方式都保留 Hermes 的操作确认。普通问答直接调用这台 GPU 的 Ollama，不传工具、聊天历史、记忆、文件或被引用消息。
 
 | 谁在什么地方发消息 | 处理方式 |
 | --- | --- |
-| 管理员私聊 | 使用 Hermes，可以操作终端和文件，确认按钮也只在这里生效 |
+| 管理员私聊 | 使用 Hermes，可以操作终端和文件、管理群开关和提醒 |
+| 管理员在已开放群内发 `@DemoBot 任务` 或 `/task@DemoBot 任务` | 进入该群或话题的 Hermes 会话，可执行命令。结果和操作确认会出现在群内，只有本人能点击确认 |
 | 私聊问答名单内的普通用户 | 仅文字问答，每次独立，不能调用工具或批准操作 |
-| 已开放群的真人成员，包括管理员 | 明确 `@机器人用户名 问题` 或 `/ask@机器人用户名 问题` 时才做文字问答，结果发在群里 |
-| 未授权私聊、未开放群、普通群消息、匿名发言或其他机器人 | 忽略。管理员在群里查询群 ID 是唯一例外 |
+| 已开放群的其他真人成员 | @ 机器人仅文字问答。即便对方也是 Telegram 群管理员，仍然没有工具权限 |
+| 已开放群的任何真人成员，包括管理员 | 用 `/ask@机器人用户名 问题` 或直接回复机器人的文字消息且不 @，仅文字问答 |
+| 未开放群 | 不在群里回答。指定管理员加机器人进群、查群 ID 或向机器人提问时，机器人私聊管理员提供开关 |
+| 未授权私聊、普通群聊、匿名发言或其他机器人 | 忽略 |
 
 #### 在 Mac 或 GPU 上配置
 
@@ -216,10 +221,81 @@ bash <(curl -fsSL https://raw.githubusercontent.com/doubleDimple/shell-tools/mas
 
 1. **管理员个人 ID** 只填自己的 Telegram 数字用户 ID，例如 `123456789`。这个人可以操作 GPU，也可能访问已经挂载的网盘。不要填用户名、群 ID 或机器人 ID。
 2. **私聊问答用户** 可以留空。允许朋友私聊问答时填 `234567890,345678901`。他们无需加入此名单也能在已开放群中提问。
-3. **问答群 ID** 默认留空。管理员先私聊机器人发送 `/start`，再把机器人加入群，在群里发送 `/id@机器人用户名`。机器人会私聊管理员返回群 ID。重新运行 `--telegram-setup`，填入类似 `-1001234567890` 的负数。多个群用英文逗号分隔。
-4. **更新和撤销** 时回车保留原值，输入 `-` 清空一整项可选名单。若要移除其中一人，输入剩余用户的完整名单。只有网关重启并确认权限插件加载成功后，才算应用完成。
+3. **问答群 ID** 可以先留空，在 Telegram 里逐个开启。也可以直接填类似 `-1001234567890` 的负数。多个群用英文逗号分隔。重新运行配置时，回车保留原值，输入 `-` 清空一整项可选名单。命令行更改在新网关启动成功后生效。
 
-建议保持 [Telegram 隐私模式](https://core.telegram.org/bots/features#privacy-mode) 开启，无需给机器人群管理员权限。如果普通 @ 没有送达，使用 `/ask@机器人用户名 北京的冬天有什么特点`。普通用户可以询问编程知识，模型也能返回代码文本，但不会在 GPU 上运行。群问答仍消耗 GPU 资源，请只开放信任的群。
+#### 在 Telegram 开启群问答和管理员任务
+
+假设机器人的用户名为 `DemoBot`，请换成自己机器人的实际用户名。**拉进群后，管理员还要确认一次**。开启后群里所有真人成员都能提问，会消耗 GPU 时间。
+
+1. 用配置中的管理员账号私聊机器人，发送 `/start`。网关显示已连接后，用该账号把机器人加入群。
+2. **已经在群里**或没收到私聊提示时，用管理员的个人身份在群里单独发一条 `/id@DemoBot`。匿名管理员或以频道身份发言无法验证身份。
+3. 在机器人私聊里核对群名和群 ID，点击「开启本群问答」。同一台机器上立即生效并保存。再次发送 `/id@DemoBot` 可以关闭。该群只认最近一次发出的按钮，重启后要重新获取按钮。
+4. 在群里发 `/ask@DemoBot` 测试收发。机器人应立即回复使用提示，不调用模型。再发 `/ask@DemoBot 你好`，或直接回复机器人的文字消息。每个问题独立处理，需要的上下文请写进新消息。
+5. 用管理员账号在群里发 `@DemoBot 请执行 pwd，返回实际输出`，或者发 `/task@DemoBot 请执行 nvidia-smi，只返回显卡型号`。还可以发 `/status@DemoBot` 等 Hermes 指令。如果普通 @ 没有送达，请使用 `/task@DemoBot`。
+
+**群内任务的输出和确认信息对群成员可见。** 涉及网盘、密钥和其他隐私时请私聊。脚本按消息发送人的 Telegram 数字 ID 核验管理员。群任务只接收管理员新发的文字，引用、转发、代发和编辑消息不能把他人的内容带入任务。需要直接上传附件时请私聊。关闭该群会同时停止接收新的群任务和普通问答。
+
+建议保持 [Telegram 隐私模式](https://core.telegram.org/bots/features#privacy-mode) 开启。普通 @ 可能不会送达，请优先使用带用户名的命令或回复机器人。无需授予群管理员权限，机器人需要有权在目标群和话题里发文字。若 Telegram 拒绝管理员的群内测试回复，机器人会尝试私聊提示。
+
+#### 关掉 Mac 后继续用 Telegram
+
+不加 `--foreground` 时，Hermes 网关在 Colab 虚拟机内独立运行。在 Mac 上按需选一条，等显示「Telegram 已连接」并回到命令提示符后再关 Mac。同一台机器上由本脚本启动的旧网关会被替换，原前台命令会结束。请等正在执行的任务完成后再更新。
+
+```bash
+# 新开或复用 A100，配置机器人并备份智能体
+colab-setup --gpu A100 --telegram-setup --drive
+
+# 已有 a100 会话，首次配置或修改权限
+colab-setup --session a100 --telegram-setup --drive
+
+# 同一台机器已配过机器人，复用保存的设置
+colab-setup --session a100 --telegram --drive
+```
+
+**每小时提醒默认开启。** 绑定后，虚拟机从开机起每满一小时，机器人私聊管理员一次，显示北京时间的开机时间、已运行时长、按 Pro+ 24 小时估算的剩余时间和参考结束时间。例如 06:43 开机，07:15 才绑定，第一次提醒在 07:43。聊天、切换前后台或重启网关不会重置开机时间，也不会补发错过的提醒。
+
+[Google 说明](https://research.google.com/colaboratory/faq.html)中，Pro+ 在计算单元充足时可连续执行代码最长 24 小时。提醒采用这个时长作参考，实际回收可能更早，脚本不会定时关机。虚拟机被回收、网关停止或机器人无法私聊你时不会收到提醒。
+
+**空闲提醒默认关闭**，与每小时提醒分别控制。管理员可在手机上私聊机器人，无需在 Mac 或 GPU 上另装定时任务。
+
+| 私聊指令 | 效果 |
+| --- | --- |
+| `/uptime` | 立即查看已运行时长、估算剩余时间和每小时提醒状态 |
+| `/uptime off` 或 `/uptime on` | 关闭或重新开启每小时提醒 |
+| `/idle 10` | 连续 10 分钟没有有效聊天，静默私聊管理员一次。持续空闲时每隔 10 分钟再发一次，可指定 1 到 1440 分钟 |
+| `/idle` | 查看是否开启和当前间隔 |
+| `/idle off` | 关闭提醒，网关继续运行 |
+
+管理员私聊和按钮操作、获准的私聊问答、已开放群里发给机器人的问题会重置空闲计时。普通群聊、陌生私聊和其他机器人不影响计时。两类提醒只发给管理员，不调用模型。设置保存在这台虚拟机上，同一管理员重启网关后继续生效。换管理员或换机后恢复默认设置。
+
+**提醒只能证明发送时网关仍在运行。** 它不能保证 Colab 延长会话，也不能在机器被回收后发出掉线通知。关 Mac 后 GPU 仍可能计费，请用 `colab sessions` 核对状态，确认备份完成后再用 `colab stop -s a100` 释放机器。
+
+#### Colab 空闲回收与前台运行
+
+[Colab CLI 的会话说明](https://github.com/googlecolab/google-colab-cli/blob/main/docs/01_session_management.md) 提到，后端依据内核执行和交互判断活跃情况。Telegram 收发消息、长轮询和 Ollama 模型常驻显存都不能保证机器持续在线。[Google 对 Pro+ 后台执行的说明](https://developers.google.com/workspace/admin/reseller/v1/how-tos/products#google_colab) 针对正在执行的笔记本，独立的 SSH 后台进程没有同样的保障。
+
+在 **Mac** 上用 `--foreground` 让 Colab 内核执行网关任务。以下命令按需选一条。先用 `colab sessions` 核对会话名。已有机器用 `--session`，确实需要新开时才换成 `--gpu A100` 等规格。
+
+```bash
+# 首次配置并前台运行
+colab-setup --session a100 --telegram-setup --foreground
+
+# 同一台机器复用已保存的配置，同时备份智能体
+colab-setup --session a100 --telegram --foreground --drive
+```
+
+- 脚本在 SSH 中准备环境和读取凭据，再用 `colab exec` 启动网关并等待它退出。运行时会占用该内核，其他提交到同一内核的任务可能排队。请保留终端。直接在 SSH 里运行 `bash setup.sh --telegram --foreground` 只会占用这个 SSH 终端。
+- `--timeout 0` 只取消本地 CLI 等待输出的超时。不会模拟点击、定时调用模型或自动申请新机器。**Colab 仍会计费，也可能回收机器**。网关正常退出、额度耗尽和虚拟机被回收是不同情况。
+- 关闭本机终端后，网关可能仍在运行。另开终端运行 `colab ssh -s a100`，再用 `hermes -p default gateway stop` 停止网关，恢复内核使用。关网关不停止 GPU 计费。确认需要保留的文件已备份后，在 Mac 用 `colab stop -s a100` 释放机器。
+- 需要全天在线时，建议把机器人和模型放在自己常开的机器上。[Colab Enterprise](https://docs.cloud.google.com/colab/docs/idle-shutdown) 也可以在新建运行时模板时关闭空闲关机。它使用独立的运行时配置和计费方式，当前脚本面向普通 Colab。
+
+**Pro+ 用户想关闭 Mac 时**，可以用正在执行的笔记本运行网关。先在 Mac 用上面的后台命令完成配置，在 GPU 的 SSH 中执行 `hermes -p default gateway stop` 停下原网关，退出 SSH。再在 Mac 运行 `colab url -s a100`，打开返回的链接，确认连接到同一台机器。只在自己的私有笔记本里运行这个单元，等网关连接后再关闭浏览器。未挂载网盘时去掉 `--drive`。
+
+```python
+!bash ~/.config/google-colab/agent/hermes.sh --telegram --foreground --drive
+```
+
+此时笔记本在执行实际的网关任务。按 [Colab 官方说明](https://research.google.com/colaboratory/faq.html)，Pro+ 在计算单元充足时支持最长 24 小时连续执行。Telegram 提醒不增加这个时长。
 
 #### 重启、迁移和排查
 
@@ -228,18 +304,27 @@ bash <(curl -fsSL https://raw.githubusercontent.com/doubleDimple/shell-tools/mas
 colab-setup --session a100 --telegram
 
 # GPU 上查看当前网关和默认智能体的配对
-hermes gateway status
+hermes -p default gateway status
 hermes -p default pairing list
 tail -n 40 ~/.hermes/logs/colab-gateway.log
 
 # 只停止网关，GPU 仍按时计费
-hermes gateway stop
+hermes -p default gateway stop
 ```
 
 - 首次启动也可预填 GPU 上权限为 `600` 的 `/root/colab-bot.env`，格式见 [bot.env.example](bot.env.example)。旧版 `TG_ALLOWED_IDS` 只有一个 ID 时可以沿用为管理员。多人名单必须明确指定一人，其他人按需重新加入问答名单。
-- 角色按机器人保存在 GPU 的 `~/.hermes/colab-telegram/<机器人数字ID>.json`，后续以保存的权限为准，用 `--telegram-setup` 修改。token 在所选智能体的 `.env` 中。脚本不会把这两个文件同步到 Google Drive 或下载到 Mac。更换机器后要重新配置。
+- 角色按机器人保存在 GPU 的 `~/.hermes/colab-telegram/<机器人数字ID>.json`，私聊按钮和 `--telegram-setup` 都更新这份配置。token 在所选智能体的 `.env` 中。脚本不会把这两个文件同步到 Google Drive 或下载到 Mac。更换机器后要重新配置。
 - 脚本为 Hermes 安装 [Telegram 消息处理插件](https://hermesagent.com/docs/developer-guide/plugins)。若发现额外配对或全局授权，会要求先检查。确认后可用 `hermes -p default pairing revoke telegram 用户数字ID` 撤销旧配对。使用命名智能体时替换 `default`。不要把问答用户或群加入 [Hermes 原生授权名单](https://hermesagent.com/docs/user-guide/messaging/telegram)，那会给他们智能体访问权限。
-- 旧版 `bot.sh` 与 Hermes 的分级权限相互独立。不要让两者使用同一 token。企业微信普通聊天仍使用 `bot.sh`。
+
+#### 使用普通聊天脚本 bot.sh
+
+`bot.sh` 和 `bot.py` 直接调用 Ollama，没有 Hermes 工具或私聊开关。**不要让两个入口同时使用同一 token**。普通聊天不使用 Hermes 的 `TG_ADMIN_ID`、`TG_USER_IDS` 或 `TG_GROUP_IDS`。
+
+1. 在 GPU 的 `/root/colab-bot.env` 填好 `TG_BOT_TOKEN`、`OLLAMA_MODEL`，把自己的数字 ID 填入 `TG_ALLOWED_IDS`，运行 `bash bot.sh`。
+2. 先私聊机器人发 `/start`。名单内用户可在群里发 `/id@DemoBot`，机器人会私聊发回群 ID。
+3. 在同一配置文件填 `TG_CHAT_GROUP_IDS=-1001234567890`，换成实际群 ID，多个用英文逗号分隔。重启该脚本后在群里发 `/ask@DemoBot 你好` 测试。群问答不读取或保存私聊上下文。
+
+`TG_CHAT_GROUP_IDS` 留空不开群问答。`TG_ALLOWED_IDS` 同时限制私聊和已开放群内的提问者。**留空会允许任何人私聊及已开放群的所有真人成员提问**。在自己的常开主机上，也可以从项目目录运行 `python3 bot.py`，提前把这些配置设置为环境变量，确保本机 Ollama 已加载或下载所选模型。
 
 ## 这台机器能做什么
 
@@ -403,7 +488,7 @@ colab stop -s a100
 
 ## 限制
 
-- 单次会话大约 24 小时。到点机器回收，系统和模型都要重装。权重和结果要另存，不要只放在机器磁盘上。
+- [Google Colab 官方说明](https://research.google.com/colaboratory/faq.html) 中，普通笔记本通常最多运行 12 小时，Pro+ 在计算单元充足时可连续执行代码最长 24 小时。资源、用量和空闲状态都会影响实际时长。虚拟机回收后需要重新安装环境和模型，重要文件请另存。
 - 机器开着就扣单元，空着也扣。A100 40GB 按 9.59 单元/小时，1000 单元大约 4 天。
 - 显卡不保证分到。余额够也可能暂时申请不到大卡。
 - Ollama 只监听 `127.0.0.1:11434`。同时只能有一条 `colab ssh`，`colab-code` 占用这条连接时，交互式 SSH 会返回 HTTP 429。

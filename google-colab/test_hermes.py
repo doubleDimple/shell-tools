@@ -172,6 +172,7 @@ class AgentTests(unittest.TestCase):
         self.assertNotIn("model", yaml.safe_load((self.root / "config.yaml").read_text()))
         env = agent.env_values(home / ".env")
         self.assertEqual(env["TELEGRAM_ALLOWED_USERS"], "42")
+        self.assertEqual(env["TELEGRAM_ALLOWED_CHATS"], "42")
         self.assertEqual(env["TELEGRAM_GROUP_ALLOWED_USERS"], "")
         self.assertEqual(env["TELEGRAM_GROUP_ALLOWED_CHATS"], "")
         self.assertEqual(env["TELEGRAM_ALLOW_ALL_USERS"], "false")
@@ -236,6 +237,77 @@ class AgentTests(unittest.TestCase):
             child.poll.side_effect = lambda: ready.write_text("42") and None
             agent.start_gateway("default", settings)
             self.assertEqual(child.terminate.call_count, 2)
+            self.assertTrue(launch.call_args.kwargs["start_new_session"])
+            agent.start_gateway("default", settings, foreground=True)
+            self.assertFalse(launch.call_args.kwargs["start_new_session"])
+
+    def test_notice_preferences_survive_restart_only_with_same_admin(self):
+        settings = {"token": "123:fake", "profile": "default", "admin": "42", "users": "", "groups": ""}
+        path = agent.telegram_roles.policy_file(self.root, settings["token"])
+        agent.configure(self.root, "model", settings)
+        policy = json.loads(path.read_text())
+        self.assertNotIn("idle_minutes", policy)
+        path.write_text(json.dumps({**policy, "idle_minutes": 10, "hourly": False}))
+        agent.configure(self.root, "new-model", settings)
+        self.assertEqual(json.loads(path.read_text())["idle_minutes"], 10)
+        self.assertFalse(json.loads(path.read_text())["hourly"])
+        agent.configure(self.root, "new-model", {**settings, "admin": "55"})
+        self.assertNotIn("idle_minutes", json.loads(path.read_text()))
+        self.assertNotIn("hourly", json.loads(path.read_text()))
+
+    def test_foreground_setup_and_kernel_share_only_saved_settings(self):
+        args = ["hermes.sh", "--telegram", "--foreground", "--gateway-stage"]
+        settings = {"TG_BOT_TOKEN": "123:secret", "TG_ADMIN_ID": "42", "TG_GROUP_IDS": "-10011"}
+        with (
+            patch.object(sys, "platform", "linux"),
+            patch.object(agent, "gpu_info", return_value=("A100", 40536)),
+            patch.object(agent, "install_hermes") as install,
+            patch.object(agent, "start_gateway") as start,
+            patch.object(agent, "watch_gateway") as watch,
+            contextlib.redirect_stdout(io.StringIO()) as output,
+        ):
+            with patch.object(sys, "argv", [*args, "prepare"]), patch.dict(os.environ, settings):
+                agent.main()
+                start.assert_not_called()
+            start.return_value.wait.return_value = 0
+            with (
+                patch.object(sys, "argv", [*args, "run"]),
+                patch.dict(os.environ, {"TG_BOT_TOKEN": "456:wrong"}),
+            ):
+                agent.main()
+                self.assertNotIn("TG_BOT_TOKEN", os.environ)
+            install.assert_called_once()
+            start.assert_called_once_with(
+                "default",
+                {"token": "123:secret", "profile": "default", "admin": "42", "users": "", "groups": "-10011"},
+                foreground=True,
+            )
+            self.assertNotIn("123:secret", output.getvalue())
+            start.return_value.wait.assert_called_once_with(timeout=None)
+            watch.assert_not_called()
+            (self.root / "colab-telegram" / "123.json").unlink()
+            with (
+                patch.object(sys, "argv", [*args, "run"]),
+                self.assertRaisesRegex(agent.SetupError, "telegram-setup"),
+            ):
+                agent.main()
+            self.assertEqual(start.call_count, 1)
+
+    def test_foreground_stops_and_saves_drive_on_interrupt(self):
+        with (
+            patch.object(subprocess, "Popen") as launch,
+            patch.object(agent, "periodic_backup") as periodic,
+            patch.object(agent, "save_drive") as save,
+            self.assertRaises(SystemExit) as exit_code,
+        ):
+            backup = object()
+            child = launch.return_value
+            child.wait.side_effect = [subprocess.TimeoutExpired("hermes", 60), KeyboardInterrupt, 0]
+            agent.wait_in_foreground(child, backup, gateway=True)
+        self.assertEqual(exit_code.exception.code, 130)
+        child.terminate.assert_called_once()
+        periodic.assert_called_once_with(backup)
+        save.assert_called_once_with(backup)
 
     def test_model_fallback(self):
         self.assertEqual(agent.recommended_model(40536), "qwen3.5:35b")

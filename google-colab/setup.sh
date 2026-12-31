@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 一个入口。自己判断是在 Colab GPU 上，还是在外面的电脑上，然后打开配置界面。
 # 方向键选择，回车确认。Hermes 和模型都运行在 GPU 上。
-# 会话大约 24 小时会被回收，之后重新运行本脚本即可。
+# 空闲或达到平台限制时会话可能被回收。
 #
 # 用法:
 #   bash setup.sh
@@ -61,6 +61,7 @@ HERMES_CHOOSE=0
 NO_LAUNCH=0
 TELEGRAM=0
 TELEGRAM_SETUP=0
+FOREGROUND=0
 SESSION_ARG=""
 CONNECT=0
 PROFILE=""
@@ -71,33 +72,92 @@ localize() {
 }
 
 usage() {
-    cat <<'EOF'
-Colab  /  Ollama + Hermes Agent
+    local gpu mode
+    local help_gpus=(T4 L4 A100 G4 H100)
+    cat <<EOF
+colab-setup  ·  Google Colab / Hermes / Telegram
 
-  bash setup.sh                                       打开控制台 / Control panel
-  bash setup.sh --connect                             登录已有机器（含网页端） / SSH into a running VM
-  bash setup.sh --hermes                              启用智能体 / Start an agent
-  bash setup.sh --hermes --session a100               复用会话 / Existing session
-  bash setup.sh --session a100 --telegram-setup       设置机器人权限 / Configure bot access
-  bash setup.sh --gpu A100 --hermes --drive           开机并恢复记忆 / Open and restore
-  bash setup.sh --gpu A100 --hermes --model qwen3.5:35b
-  bash setup.sh --gpu T4 --model qwen3:14b,qwen3:8b
+  colab-setup             $(localize '打开控制台' 'Open the menu')
+  colab-setup --help      $(localize '查看命令速查表' 'Show this guide')
+  colab sessions          $(localize '查看运行中的会话' 'List running VMs')
+  colab usage             $(localize '查看余额和用量' 'Check usage')
 
-  --hermes          复用兼容模型，缺少时下载 / Use or install a compatible model
-  --profile NAME    选择已有 Hermes 智能体 / Existing Hermes profile
-  --drive           从 Google Drive 恢复并自动备份 / Restore and auto-save to Drive
-  --drive-backup    只备份到 Google Drive / Back up now without launching Hermes
-  --drive-restore   只恢复缺少的文件 / Restore missing files without launching Hermes
-  --telegram        启动 Telegram，复用权限 / Start Telegram with saved access rules
-  --telegram-setup  设置管理员、问答用户和群并启动 / Configure Telegram roles and start
-  --no-launch       只安装、验证和配置 / Configure Hermes without opening the CLI
-  --connect         只连接已有机器，可加 --session NAME / SSH only, optionally select --session NAME
-  --session NAME    指定已有会话，默认启用 Hermes / Existing session, starts Hermes by default
-  --gpu GPU         T4, L4, A100, G4, H100   创建或复用 / Open or reuse
-  --high-mem        申请高 RAM 规格，显存以实际分配为准 / Request high system RAM
-  --model TAG       Ollama 模型，普通安装可用逗号分隔 / Ollama tag, one for Hermes
-  --all             安装显存允许的全部聊天模型 / Install all fitting chat models
-  --lang zh|en      选择语言 / Language
+Telegram  ·  $(localize '关掉 Mac 后继续在虚拟机后台运行（以 A100 为例，按需选一条）' 'Run on the VM without your Mac (A100 example, choose one)')
+  $(localize '开机并配置' 'Start and set up')
+  colab-setup --gpu A100 --telegram-setup --drive
+  $(localize '已有机器，复用配置' 'Reuse saved access on an existing VM')
+  colab-setup --session a100 --telegram --drive
+  $(localize '等显示已连接、命令返回后即可关 Mac。虚拟机仍计费，Colab 仍可能回收。' 'After connection and command exit you can shut down your Mac. VM charges and limits apply.')
+  $(localize '每满一小时自动私聊管理员。/uptime 查看开机时长和 24 小时参考倒计时，/uptime off 关闭，/uptime on 开启。' 'Hourly admin DMs follow VM uptime. /uptime shows uptime and a 24-hour estimate. Use /uptime off or /uptime on.')
+  $(localize '管理员私聊 /idle 10 开启空闲提醒，/idle 查看，/idle off 关闭。提醒不保证保活。' 'Admin DM: /idle 10 for idle notices, /idle to check, /idle off to stop. Notices do not guarantee uptime.')
+
+Telegram  ·  $(localize '前台运行 + Google Drive 自动备份' 'Foreground + Google Drive backup')
+  $(localize '在 Mac 上按需只执行一条。GPU 开机后持续计费，前台运行仍有时长限制。' 'Run one command on your Mac. Billing and runtime limits apply.')
+
+1  $(localize '开机或复用同规格 GPU，配置机器人' 'Start or reuse a GPU and set up Telegram')
+EOF
+    for gpu in "${help_gpus[@]}"; do
+        printf '  colab-setup --gpu %s --telegram-setup --foreground --drive\n' "$gpu"
+        if [[ "$gpu" == T4 || "$gpu" == A100 ]]; then
+            printf '  colab-setup --gpu %s --high-mem --telegram-setup --foreground --drive\n' "$gpu"
+        fi
+    done
+    for mode in --telegram-setup --telegram; do
+        if [[ "$mode" == --telegram-setup ]]; then
+            printf '\n2  %s\n' "$(localize '已有机器，首次配置或修改权限' 'Set up or edit access on an existing VM')"
+        else
+            printf '\n3  %s\n' "$(localize '同一台机器，沿用已保存的权限' 'Start with saved access on the same VM')"
+        fi
+        for gpu in "${help_gpus[@]}"; do
+            printf '  colab-setup --session %s %s --foreground --drive\n' "$(session_name_for "$gpu")" "$mode"
+        done
+    done
+    cat <<EOF
+
+  $(localize '会话名以 colab sessions 为准。高内存版沿用 t4 或 a100。换机后需重新配置机器人。' 'Check names with colab sessions. Set up Telegram again on a new VM.')
+
+4  $(localize '开启群问答和管理员任务（把 DemoBot 换成实际用户名）' 'Enable group Q&A and admin tasks (replace DemoBot with your bot username)')
+  $(localize '管理员先私聊发送 /start，再在群里发送 /id@DemoBot。' 'As admin, send /start in DM, then /id@DemoBot in the group.')
+  $(localize '在私聊中点击「开启本群问答」，再回群里测试。' 'Confirm in DM, then test in the group.')
+  /ask@DemoBot $(localize '你好' 'Hello')
+  $(localize '仅管理员本人能在已开启的群发起 Hermes 任务。结果群内可见，敏感操作请私聊。' 'Only the configured admin can start Hermes tasks in enabled groups. Results are visible to members. Keep sensitive tasks in DMs.')
+  @DemoBot $(localize '请执行 pwd，返回实际输出' 'Run pwd and return its output')
+  /task@DemoBot $(localize '请执行 nvidia-smi，只返回显卡型号' 'Run nvidia-smi and return only the GPU name')
+  $(localize '普通 @ 没反应时用 /task@DemoBot。/ask@DemoBot 始终只做文字问答。' 'Use /task@DemoBot if mentions do not arrive. /ask@DemoBot always uses text-only Q&A.')
+
+5  $(localize '连接、备份和关机（以 a100 为例）' 'Connect, back up and stop (example session a100)')
+  $(localize '登录 GPU' 'Connect     ')    colab-setup --connect --session a100
+  $(localize '停止网关' 'Stop gateway')    hermes -p default gateway stop
+  $(localize '回到 Mac' 'Back to Mac ')    exit
+  $(localize '手动备份' 'Back up     ')    colab-setup --session a100 --drive-backup
+  $(localize '恢复文件' 'Restore     ')    colab-setup --session a100 --drive-restore
+  $(localize '释放机器' 'Delete VM   ')    colab stop -s a100
+  $(localize '停止网关后 GPU 仍会计费。释放机器会清空虚拟机磁盘，请先备份。' 'Stopping the gateway leaves billing active. Back up before deleting the VM.')
+
+6  $(localize 'Hermes 和模型' 'Hermes and models')
+  colab-setup --session a100 --hermes
+  colab-setup --session a100 --profile coder --hermes --drive
+  colab-setup --gpu A100 --hermes --model qwen3.5:35b
+  colab-setup --gpu T4 --model qwen3:14b,qwen3:8b
+
+$(localize '参数（未配置快捷命令时，在脚本目录用 bash setup.sh 代替 colab-setup）' 'Options (from this folder, bash setup.sh also works)')
+  --gpu GPU         $(localize '创建或复用 T4、L4、A100、G4、H100' 'Start or reuse T4, L4, A100, G4 or H100')
+  --high-mem        $(localize 'T4 或 A100 申请高系统内存，显存以实际分配为准' 'High system RAM on T4 or A100')
+  --session NAME    $(localize '只用已有会话，与 --gpu 二选一' 'Existing VM only. Omit --gpu.')
+  --connect         $(localize '只登录已有机器，可加 --session NAME' 'SSH only, optionally specify --session NAME')
+  --telegram-setup  $(localize '设置管理员、用户和群并启动' 'Edit access and start Telegram')
+  --telegram        $(localize '按已有权限启动机器人' 'Start Telegram with saved access')
+  --foreground      $(localize '前台运行 Telegram，省略则后台运行' 'Run Telegram in foreground')
+  --drive           $(localize '恢复并自动备份智能体，不含机器人凭据' 'Restore and auto-save the agent without credentials')
+  --drive-backup    $(localize '只备份' 'Back up only')
+  --drive-restore   $(localize '只恢复缺少的文件' 'Restore missing files only')
+  --hermes          $(localize '进入智能体，缺少模型时下载' 'Start an agent and download a model if needed')
+  --profile NAME    $(localize '选择已有智能体' 'Existing Hermes profile')
+  --no-launch       $(localize '只安装、验证和配置' 'Configure without launching')
+  --model TAG       $(localize '聊天模型可用逗号分隔，Hermes 用一个' 'Model tags separated by commas. Use one for Hermes.')
+  --all             $(localize '安装显存允许的全部聊天模型' 'Install all fitting chat models')
+  --lang zh|en      $(localize '选择语言，英文帮助用 colab-setup --lang en --help' 'Choose a language')
+  -h, --help        $(localize '显示帮助' 'Show help')
 EOF
 }
 
@@ -126,6 +186,7 @@ while [[ $# -gt 0 ]]; do
         --profile) PROFILE="$2"; HERMES=1; shift 2 ;;
         --telegram) TELEGRAM=1; HERMES=1; shift ;;
         --telegram-setup) TELEGRAM_SETUP=1; TELEGRAM=1; HERMES=1; shift ;;
+        --foreground) FOREGROUND=1; shift ;;
         --no-launch) NO_LAUNCH=1; HERMES=1; shift ;;
         --lang)
             case "$2" in
@@ -140,6 +201,12 @@ while [[ $# -gt 0 ]]; do
         *) err "未知参数 / Unknown argument: $1"; usage; exit 2 ;;
     esac
 done
+
+if [[ "$FOREGROUND" == 1 && "$TELEGRAM" == 0 ]]; then
+    err "$(localize '--foreground 只能搭配 --telegram 或 --telegram-setup' \
+                    'Use --foreground with --telegram or --telegram-setup')"
+    exit 2
+fi
 
 if [[ "$CONNECT" == 1 ]]; then
     if [[ "$HERMES" == 1 || "$GPU_SET" == 1 || "$HIGH_MEM" == 1 || -n "$MODEL_ARG" || "$INSTALL_ALL" == 1 ]]; then
@@ -595,6 +662,21 @@ select_session() {
     use_session "${indexes[$sel]}"
 }
 
+# 在内核中运行已配置好的网关。只传启动参数，凭据和权限始终留在 VM。
+run_gateway_in_kernel() {
+    local args=(--lang "$UI_LANG" --telegram --foreground --gateway-stage run)
+    if [[ -n "$PROFILE" ]]; then args+=(--profile "$PROFILE"); fi
+    if [[ "$DRIVE" == --drive ]]; then args+=(--drive); fi
+    warn "$(localize '前台网关会占用 Colab 内核，GPU 持续计费。另开 SSH 运行 hermes -p default gateway stop 可停止网关。' \
+                     'The gateway occupies the Colab kernel. Billing continues. Use hermes -p default gateway stop over SSH.')"
+    # --timeout 0 只取消本机 CLI 的输出等待超时。离开终端不保证远端任务已停止。
+    python3 - "${args[@]}" <<'PY' | "$COLAB_BIN" exec -s "$SESSION" --timeout 0
+import sys
+print("import os, subprocess")
+print(f"subprocess.run(['bash', os.path.expanduser('~/.config/google-colab/agent/hermes.sh'), *{sys.argv[1:]!r}], check=True)")
+PY
+}
+
 # 一个包带齐运行时脚本。凭据只在 GPU 上输入和读取，不下载到外部电脑。
 run_hermes() {
     local args=(--lang "$UI_LANG") package remote status=0
@@ -611,9 +693,13 @@ run_hermes() {
     fi
     if [[ "$NO_LAUNCH" == 1 ]]; then args+=(--no-launch); fi
     if [[ -n "$DRIVE" ]]; then args+=("$DRIVE"); fi
+    if [[ "$FOREGROUND" == 1 ]]; then args+=(--foreground); fi
     if on_gpu_vm; then
         exec bash "$DIR/hermes.sh" "${args[@]}"
     fi
+    # 交互配置需要 SSH 终端。准备成功后再由内核启动唯一一个网关。
+    local ssh_args=("${args[@]}")
+    if [[ "$FOREGROUND" == 1 ]]; then ssh_args+=(--gateway-stage prepare); fi
 
     info "$(localize "目标会话 $SESSION · Hermes" "Session $SESSION · Hermes")"
     if [[ -n "$DRIVE" ]]; then
@@ -638,6 +724,8 @@ run_hermes() {
     fi
     rm -f "$package"
     # ssh -- CMD 分配交互终端，远程命令失败时也能获得真实退出码。
+    # HOME 和位置参数需要在虚拟机上展开。
+    # shellcheck disable=SC2016
     "$COLAB_BIN" ssh -s "$SESSION" -- bash -c '
         set -eu
         dir="$HOME/.config/google-colab/agent"
@@ -646,7 +734,11 @@ run_hermes() {
         rm -f "$1"
         shift
         exec bash "$dir/hermes.sh" "$@"
-    ' colab-agent "$remote" "${args[@]}" || status=$?
+    ' colab-agent "$remote" "${ssh_args[@]}" || status=$?
+    if [[ "$status" == 0 && "$FOREGROUND" == 1 ]]; then
+        run_gateway_in_kernel
+        return
+    fi
     if [[ "$status" == 255 ]]; then
         warn "$(localize '若出现 HTTP 429，请退出已有 SSH 后重试，或在已有 SSH 中执行下行命令' \
                          'For HTTP 429, close the other SSH or run this in its terminal')"

@@ -1,15 +1,24 @@
-"""Hermes Telegram 插件。只有指定管理员的私聊可以继续到 Hermes。"""
+"""Hermes Telegram 插件。只有指定管理员的私聊和已开放群里的明确指令能使用工具。"""
 
 import asyncio
+import contextvars
 import http.client
 import json
 import logging
 import os
 import re
+import secrets
+import tempfile
+import time
+import weakref
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 NAME = "colab-telegram-roles"
 LOG = logging.getLogger(NAME)
+GROUP_BUTTON = "colab-group:"
+HOUR = 3600
+BEIJING = timezone(timedelta(hours=8))
 
 
 def normalize_ids(raw, *, groups=False):
@@ -39,6 +48,40 @@ def policy_file(root, token):
     if not re.fullmatch(r"[1-9][0-9]{0,15}", bot_id):
         raise ValueError("Invalid Telegram bot ID")
     return root / "colab-telegram" / f"{bot_id}.json"
+
+
+def idle_minutes(policy):
+    value = policy.get("idle_minutes")
+    return value if type(value) is int and 1 <= value <= 1440 else 0
+
+
+def uptime_seconds():
+    """使用 Colab Linux 虚拟机的开机时钟，不依赖网关、笔记本或本地电脑的启动时间。"""
+    try:
+        return time.clock_gettime(time.CLOCK_BOOTTIME)
+    except (AttributeError, OSError):
+        return None
+
+
+def uptime_message(elapsed):
+    if elapsed is None:
+        return "暂时无法读取虚拟机开机时长。"
+    start = datetime.now(BEIJING) - timedelta(seconds=elapsed)
+    hours, minutes = divmod(int(elapsed // 60), 60)
+    lines = [
+        f"Colab 已运行 {hours} 小时 {minutes} 分钟",
+        f"开机时间 {start:%m-%d %H:%M}（北京时间）",
+    ]
+    if hours < 24:
+        end = start + timedelta(hours=24)
+        left_hours, left_minutes = divmod(24 * 60 - int(elapsed // 60), 60)
+        lines.append(
+            f"按 Pro+ 24 小时估算，约剩 {left_hours} 小时 {left_minutes} 分钟，至 {end:%m-%d %H:%M}。"
+        )
+    else:
+        lines.append("已达到 24 小时参考时长，当前机器仍在线。请及时保存工作。")
+    lines.append("实际回收时间由 Google 决定，空闲或额度不足时可能提前停止。")
+    return "\n".join(lines)
 
 
 def ask_ollama(model, question):
@@ -73,64 +116,396 @@ def ask_ollama(model, question):
     return text.strip()[:3600]
 
 
-def group_question(message, username):
-    # PTB 按 Telegram 的 UTF-16 偏移解析真实的 @mention，避免名字前缀、引用和正文误触发。
+def group_address(text, entities, username):
+    """只认 Telegram 标注的本机器人用户名或定向命令，返回入口和去掉该入口的正文。"""
+    # 两种入口都只认 Telegram 标注的实体。按 UTF-16 偏移移除命中的那一处，保留表情和同名正文。
     handle = "@" + username.lower()
-    for entity in message.entities or ():
-        value = message.parse_entity(entity)
-        if entity.type == "bot_command" and entity.offset == 0 and value.lower() == "/ask" + handle:
-            return message.text[len(value) :].strip()
-        if entity.type == "mention" and value.lower() == handle:
-            return message.text.replace(value, "", 1).strip()
-    return ""
+    raw = text.encode("utf-16-le")
+    for kind, offset, length in entities:
+        if kind not in ("bot_command", "mention"):
+            continue
+        start, end = offset * 2, (offset + length) * 2
+        value = raw[start:end].decode("utf-16-le").lower()
+        if kind == "bot_command" and start == 0:
+            command, _, target = value.partition("@")
+            if target == username.lower() and re.fullmatch(r"/[a-z0-9_]{1,32}", command):
+                return command, raw[end:].decode("utf-16-le").strip()
+            break  # 发给其他机器人的命令，即使参数里还有本机器人用户名也不接管。
+        if kind == "mention" and value == handle:
+            return "mention", (raw[:start] + raw[end:]).decode("utf-16-le").strip()
+    return None, None
+
+
+def group_question(text, entities, username, *, reply_to_bot=False):
+    """普通聊天脚本只处理问答。空字符串表示叫了机器人但没附问题。"""
+    address, body = group_address(text, entities, username)
+    if address in ("mention", "/ask"):
+        return body
+    if reply_to_bot and not text.startswith("/"):
+        return text.strip()
+    return None
 
 
 class Router:
-    def __init__(self, policy):
+    def __init__(self, policy, path, application, adapter):
         ids = validate(policy["admin"], policy["users"], policy["groups"])
+        self.policy = policy
+        self.path = path
         self.admin = int(ids["admin"])
         self.users = {int(uid) for uid in ids["users"].split(",") if uid}
         self.groups = {int(gid) for gid in ids["groups"].split(",") if gid}
         self.model = policy["model"]
         self.busy = asyncio.Lock()
+        self.pending = {}
+        self.application = application
+        self.adapter = adapter
+        self.idle_timer = None
+        self.hourly_timer = None
+        self.reset_idle()
+        self.schedule_hourly()
+
+    def schedule_notice(self, delay, notify):
+        # 不让定时器保留本次消息上下文，也不阻止重连时旧网关被释放。
+        ref = weakref.ref(self)
+
+        def due():
+            router = ref()
+            if not router:
+                return
+            if router.application.running:
+                router.application.create_task(notify(router, timer))
+            elif timer is router.hourly_timer:
+                # PTB 注册插件后才连接 Telegram，恰逢整点时保留下次提醒。
+                router.schedule_hourly()
+            elif timer is router.idle_timer:
+                router.reset_idle()
+
+        timer = asyncio.get_running_loop().call_later(delay, due, context=contextvars.Context())
+        return timer
+
+    def schedule_hourly(self):
+        if self.hourly_timer is not None:
+            self.hourly_timer.cancel()
+            self.hourly_timer = None
+        elapsed = uptime_seconds()
+        if elapsed is not None and self.policy.get("hourly", True) is True:
+            # 每次按开机时长对齐下一个整小时，晚绑定、重连和网络延迟都不补发旧提醒。
+            self.hourly_timer = self.schedule_notice(HOUR - elapsed % HOUR + 0.25, Router.notify_hourly)
+
+    async def notify_hourly(self, timer):
+        from telegram.error import TelegramError
+
+        if timer is not self.hourly_timer or not self.application.running:
+            return
+        try:
+            current = json.loads(self.path.read_text(encoding="utf-8"))
+            if not isinstance(current, dict) or current.get("admin") != str(self.admin):
+                return
+            if current.get("hourly", True) is not True:
+                return
+            await self.application.bot.send_message(
+                chat_id=self.admin,
+                text=uptime_message(uptime_seconds()) + "\n发送 /uptime off 关闭每小时提醒。",
+                parse_mode=None,
+            )
+        except (OSError, ValueError, TelegramError) as error:
+            LOG.warning("Telegram hourly notice failed (%s)", type(error).__name__)
+        if self.hourly_timer is timer and self.application.running:
+            self.schedule_hourly()
+
+    async def uptime_command(self, message, bot):
+        parts = (message.text or "").strip().lower().split()
+        if not parts or parts[0] not in ("/uptime", f"/uptime@{bot.username.lower()}"):
+            return False
+        usage = "发送 /uptime on 开启每小时提醒，/uptime off 关闭。"
+        if len(parts) == 2 and parts[1] in ("on", "off"):
+            try:
+                self.save_policy(hourly=parts[1] == "on")
+            except (OSError, ValueError):
+                await message.reply_text("设置未保存，请检查网关权限配置。", parse_mode=None)
+                return True
+            self.schedule_hourly()
+        elif len(parts) > 1:
+            await message.reply_text(usage, parse_mode=None)
+            return True
+        status = "已开启" if self.hourly_timer is not None else "已关闭"
+        await message.reply_text(
+            uptime_message(uptime_seconds()) + f"\n每小时提醒{status}。{usage}", parse_mode=None
+        )
+        return True
+
+    def reset_idle(self):
+        """只在有效互动或本轮提醒结束时计时，无需轮询 Telegram 或调用模型。"""
+        if self.idle_timer is not None:
+            self.idle_timer.cancel()
+            self.idle_timer = None
+        if minutes := idle_minutes(self.policy):
+            self.idle_timer = self.schedule_notice(minutes * 60, Router.notify_idle)
+
+    async def notify_idle(self, timer):
+        from telegram.error import TelegramError
+
+        # 从定时器到协程启动之间可能又有新消息或关闭指令。
+        if timer is not self.idle_timer or not self.application.running:
+            return
+        minutes = idle_minutes(self.policy)
+        try:
+            current = json.loads(self.path.read_text(encoding="utf-8"))
+            if not isinstance(current, dict) or current.get("admin") != str(self.admin):
+                return
+            if idle_minutes(current) != minutes:
+                return
+            if not self.busy.locked():
+                await self.application.bot.send_message(
+                    chat_id=self.admin,
+                    text=(
+                        f"Colab 上的 Telegram 网关仍在运行，过去 {minutes} 分钟未收到有效聊天。"
+                        "\n发送 /idle off 关闭提醒。"
+                    ),
+                    disable_notification=True,
+                    parse_mode=None,
+                )
+        except (OSError, ValueError, TelegramError) as error:
+            LOG.warning("Telegram idle notice failed (%s)", type(error).__name__)
+        if self.idle_timer is timer and self.application.running:
+            self.reset_idle()
+
+    async def idle_command(self, message, bot):
+        parts = (message.text or "").strip().lower().split()
+        if not parts or parts[0] not in ("/idle", f"/idle@{bot.username.lower()}"):
+            return False
+        usage = "发送 /idle 10 开启每 10 分钟的空闲提醒，/idle off 关闭。"
+        if len(parts) == 1:
+            minutes = idle_minutes(self.policy)
+            status = f"空闲提醒已开启，间隔 {minutes} 分钟。" if minutes else "空闲提醒已关闭。"
+            await message.reply_text(status + "\n" + usage, parse_mode=None)
+            return True
+        if len(parts) == 2 and parts[1] == "off":
+            minutes = 0
+        elif len(parts) == 2 and re.fullmatch(r"[1-9][0-9]{0,3}", parts[1]) and int(parts[1]) <= 1440:
+            minutes = int(parts[1])
+        else:
+            await message.reply_text("间隔为 1 到 1440 分钟。\n" + usage, parse_mode=None)
+            return True
+        try:
+            self.save_policy(idle_minutes=minutes)
+        except (OSError, ValueError):
+            await message.reply_text("设置未保存，请检查网关权限配置。", parse_mode=None)
+            return True
+        self.reset_idle()
+        text = (
+            f"连续 {minutes} 分钟没有有效聊天时，我会静默私聊你一次。"
+            f"持续空闲时每 {minutes} 分钟再发一次。收到聊天后重新计时。\n"
+            "提醒不能保证 Colab 持续在线。发送 /idle off 关闭。"
+            if minutes
+            else "空闲提醒已关闭。"
+        )
+        await message.reply_text(text, parse_mode=None)
+        return True
+
+    async def group_settings(self, bot, chat):
+        from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+
+        if chat.type not in ("group", "supergroup") or chat.id >= 0:
+            return
+        enabled = chat.id in self.groups
+        # 只有管理员私聊里最新的按钮有效。回调不能自带任意群 ID 或授权名单。
+        key = GROUP_BUTTON + secrets.token_hex(12)
+        self.pending[chat.id] = key
+        label = "关闭本群问答" if enabled else "开启本群问答"
+        status = "已开启" if enabled else "尚未开启"
+        await bot.send_message(
+            chat_id=self.admin,
+            text=(
+                f"群「{chat.title or chat.id}」\nTelegram 群 ID  {chat.id}\n"
+                f"群问答{status}。开启后全群成员可提问，会消耗 GPU 时间。\n"
+                f"你本人 @{bot.username} 或发 /task@{bot.username} 可使用 Hermes，结果群内可见。\n"
+                f"只想文字问答时用 /ask@{bot.username} 你好。"
+            ),
+            parse_mode=None,
+            disable_web_page_preview=True,
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(label, callback_data=key)]]),
+        )
+
+    def save_policy(self, **changes):
+        # 不覆盖启动后由 --telegram-setup 重设的管理员或权限。写入成功后才更新运行中的名单。
+        path = self.path
+        if path.is_symlink() or path.parent.is_symlink():
+            raise ValueError("Invalid Telegram settings path")
+        policy = {**self.policy, **changes}
+        with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+            staged = Path(tmp) / path.name
+            staged.write_text(json.dumps(policy) + "\n", encoding="utf-8")
+            staged.chmod(0o600)
+            if json.loads(path.read_text(encoding="utf-8")) != self.policy:
+                raise ValueError("Telegram settings changed")
+            os.replace(staged, path)
+        self.policy = policy
+
+    async def group_callback(self, callback, bot):
+        group_id = next((gid for gid, key in self.pending.items() if key == callback.data), None)
+        if group_id is None:
+            await callback.answer(f"按钮已过期，请在群里重发 /id@{bot.username}", show_alert=True)
+            return
+        enabled = group_id not in self.groups
+        groups = self.groups | {group_id} if enabled else self.groups - {group_id}
+        try:
+            self.save_policy(groups=",".join(map(str, sorted(groups))))
+        except (OSError, ValueError):
+            await callback.answer("保存失败，请用 --telegram-setup 核对权限。", show_alert=True)
+            return
+        self.groups = groups
+        del self.pending[group_id]
+        await callback.answer("已开启群问答" if enabled else "已关闭群问答")
+        hint = (
+            f"已开启问答。你本人可发 /task@{bot.username} 查看 GPU 型号，结果群内可见。"
+            if enabled
+            else "已关闭问答和管理员群任务。"
+        )
+        await callback.edit_message_text(
+            f"群 {group_id} {hint}\n要更改设置，请在群里发送 /id@{bot.username}。", parse_mode=None
+        )
+
+    async def group_task(self, update, task):
+        """只转交管理员自己写的正文。保留原群和话题，隔离引用、附件和私聊上下文。"""
+        from gateway.platforms.base import MessageEvent, MessageType
+
+        message = update.message
+        thread = message.message_thread_id if message.is_topic_message else None
+        if message.chat.is_forum and not thread:
+            thread = 1
+        source = self.adapter.build_source(
+            chat_id=str(message.chat.id),
+            chat_type="group",
+            user_id=str(message.from_user.id),
+            user_name=message.from_user.full_name,
+            thread_id=str(thread) if thread else None,
+            message_id=str(message.message_id),
+        )
+        # 与原生 Telegram 适配器共用网关鉴权、会话、工具和审批。不要设置 internal 或 role_authorized。
+        await self.adapter.handle_message(
+            MessageEvent(
+                text=task,
+                message_type=MessageType.COMMAND if task.startswith("/") else MessageType.TEXT,
+                source=source,
+                user_id=source.user_id,
+                user_name=source.user_name,
+                message_id=str(message.message_id),
+                platform_update_id=update.update_id,
+                timestamp=message.date,
+                reply_expected=True,
+            )
+        )
 
     async def route(self, update, bot):
         """True 只表示允许进入 Hermes 原生处理器，其他更新一律截断。"""
+        membership = update.my_chat_member
+        if membership:
+            if (
+                membership.from_user.id == self.admin
+                and membership.old_chat_member.status in ("left", "kicked")
+                and membership.new_chat_member.status in ("member", "administrator")
+            ):
+                await self.group_settings(bot, membership.chat)
+            return False
         message = update.message
         callback = update.callback_query
         if callback:
-            # 管理员私聊中的原生确认按钮。群组和内联模式按钮永不放行。
+            # 确认按钮必须由管理员本人点击。群权限开关仍然只能在管理员私聊中操作。
             chat = getattr(callback.message, "chat", None)
-            return bool(
-                chat
-                and chat.type == "private"
-                and chat.id == self.admin
-                and callback.from_user.id == self.admin
-                and not callback.from_user.is_bot
-            )
+            if not chat or callback.from_user.id != self.admin or callback.from_user.is_bot:
+                return False
+            private = chat.type == "private" and chat.id == self.admin
+            if not private:
+                author = getattr(callback.message, "from_user", None)
+                if (
+                    chat.type not in ("group", "supergroup")
+                    or chat.id not in self.groups
+                    or not author
+                    or author.id != bot.id
+                    or callback.message.forward_origin
+                    or not isinstance(callback.data, str)
+                    or callback.data.startswith(GROUP_BUTTON)
+                ):
+                    return False
+            self.reset_idle()
+            if isinstance(callback.data, str) and callback.data.startswith(GROUP_BUTTON):
+                await self.group_callback(callback, bot)
+                return False
+            return True
         if not message or message.sender_chat or not message.from_user or message.from_user.is_bot:
             return False
         sender, chat = message.from_user.id, message.chat
         if chat.type == "private" and chat.id == sender == self.admin:
-            return True
+            if message.text or message.effective_attachment:
+                self.reset_idle()
+            return not (await self.idle_command(message, bot) or await self.uptime_command(message, bot))
         if not message.text:
             return False
-        if chat.type in ("group", "supergroup"):
+        in_group = chat.type in ("group", "supergroup")
+        if in_group:
+            if sender == self.admin and (
+                message.forward_origin or message.via_bot or message.is_automatic_forward
+            ):
+                return False
             if sender == self.admin and message.text.strip().lower() == f"/id@{bot.username.lower()}":
-                # 在未启用的群里也能取 ID，结果只发给管理员本人。
-                await bot.send_message(chat_id=self.admin, text=f"Telegram 群 ID  {chat.id}")
+                await self.group_settings(bot, chat)
+                return False
+            if chat.id not in self.groups and sender != self.admin:
+                return False
+            address, question = group_address(
+                message.text,
+                ((e.type, e.offset, e.length) for e in message.entities or ()),
+                bot.username,
+            )
+            if address is None:
+                # 单纯回复机器人只做问答，不把被引用的文字交给模型。
+                reply = message.reply_to_message
+                if not (
+                    reply
+                    and reply.text
+                    and reply.chat.id == chat.id
+                    and reply.from_user
+                    and reply.from_user.id == bot.id
+                    and not message.text.startswith("/")
+                ):
+                    return False
+                question = message.text.strip()
+            elif address in ("/idle", "/id", "/uptime") or (
+                sender != self.admin and address not in ("mention", "/ask")
+            ):
                 return False
             if chat.id not in self.groups:
+                await self.group_settings(bot, chat)
                 return False
-            question = group_question(message, bot.username)
+            if sender == self.admin and address not in (None, "/ask"):
+                if address not in ("mention", "/task"):
+                    question = f"{address} {question}".rstrip()
+                if question:
+                    self.reset_idle()
+                    try:
+                        await self.group_task(update, question)
+                    except Exception as error:  # noqa: BLE001
+                        LOG.warning("Telegram group task dispatch failed (%s)", type(error).__name__)
+                        await bot.send_message(
+                            chat_id=self.admin,
+                            text="无法确认群任务是否已交给 Hermes。请先检查网关日志和任务状态，避免重复执行。",
+                            parse_mode=None,
+                        )
+                    return False
         elif chat.type == "private" and chat.id == sender and sender in self.users:
             question = message.text.strip()
         else:
             return False
+        self.reset_idle()
         if not question:
-            return False
-        if question.startswith(("/", "!")):
-            answer = "这里只支持文字问答，系统操作请由管理员私聊机器人。"
+            if not in_group:
+                return False
+            answer = f"我在。请发送 /ask@{bot.username} 你的问题，或直接回复这条消息。"
+            if sender == self.admin:
+                answer += f"\n管理员可发 /task@{bot.username} 执行任务，结果群内可见。"
+        elif question.startswith(("/", "!")):
+            answer = "这里只支持文字问答。只有配置中的管理员可以调用 Hermes 工具。"
         elif self.busy.locked():
             answer = "正在回答其他问题，请稍后重试。"
         else:
@@ -139,8 +514,22 @@ class Router:
                     answer = await asyncio.to_thread(ask_ollama, self.model, question)
                 except (OSError, http.client.HTTPException, ValueError):
                     answer = "模型暂时无法回答，请稍后重试。"
+        # 生成期间管理员可能已在私聊中关闭了该群。
+        if in_group and chat.id not in self.groups:
+            return False
         # 不经过 Hermes 的文件标记、命令解析或 Markdown。回复原消息，保留群话题。
-        await message.reply_text(answer, do_quote=True, parse_mode=None, disable_web_page_preview=True)
+        from telegram.error import BadRequest, Forbidden
+
+        try:
+            await message.reply_text(answer, do_quote=True, parse_mode=None, disable_web_page_preview=True)
+            self.reset_idle()
+        except (BadRequest, Forbidden):
+            if not in_group or sender != self.admin:
+                raise
+            await bot.send_message(
+                chat_id=self.admin,
+                text=f"已收到群 {chat.id} 的提问，但无法回复。请检查机器人发言权限、禁言和话题状态。",
+            )
         return False
 
 
@@ -153,7 +542,7 @@ def wire(application, adapter):
     path = policy_file(root, adapter.config.token)
     if not path.exists():
         return  # 其他由用户自行管理的 Telegram 账号
-    router = Router(json.loads(path.read_text(encoding="utf-8")))
+    router = Router(json.loads(path.read_text(encoding="utf-8")), path, application, adapter)
 
     async def handle(update, context):
         try:

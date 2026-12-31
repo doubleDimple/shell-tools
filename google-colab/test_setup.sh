@@ -27,6 +27,12 @@ case "$1" in
         cat "$TMPDIR/sessions"
         ;;
     exec)
+        if [[ "$2 $3 $4 $5" == "-s a100 --timeout 0" ]]; then
+            cat >"$TMPDIR/kernel.py"
+            [[ "${FAIL_KERNEL:-}" != 1 ]] || exit 45
+            cp "$TMPDIR/received" "$TMPDIR/prepared"
+            exec "$REAL_PYTHON" "$TMPDIR/kernel.py"
+        fi
         [[ "$2 $3 $4 $5" == "-s a100 --timeout 15" ]] || exit 43
         grep -q -- '--query-gpu=memory.total' || exit 44
         echo "COLAB_VRAM_MIB=${MOCK_VRAM:-unknown}"
@@ -115,6 +121,33 @@ check_status() {
     fi
 }
 
+# 帮助必须离线可用，所有机型都有可单独复制的 Telegram 命令。
+check_status 0 --help
+cp "$tmp/log" "$tmp/help"
+check_status 0 -h
+cmp "$tmp/help" "$tmp/log"
+grep -Fxq '  colab-setup --gpu A100 --telegram-setup --drive' "$tmp/help"
+grep -Fxq '  colab-setup --session a100 --telegram --drive' "$tmp/help"
+grep -Fq '/idle 10' "$tmp/help"
+grep -Fq '/idle off' "$tmp/help"
+grep -Fq '/uptime off' "$tmp/help"
+grep -Fq '/uptime on' "$tmp/help"
+grep -Fq '@DemoBot 请执行 pwd' "$tmp/help"
+grep -Fq '/task@DemoBot' "$tmp/help"
+check_status 0 --lang en --help
+grep -Fq 'Show this guide' "$tmp/log"
+grep -Fxq '  colab-setup --gpu A100 --telegram-setup --foreground --drive' "$tmp/log"
+for gpu in T4 L4 A100 G4 H100; do
+    session=$(printf '%s' "$gpu" | tr '[:upper:]' '[:lower:]')
+    grep -Fxq "  colab-setup --gpu $gpu --telegram-setup --foreground --drive" "$tmp/help"
+    grep -Fxq "  colab-setup --session $session --telegram-setup --foreground --drive" "$tmp/help"
+    grep -Fxq "  colab-setup --session $session --telegram --foreground --drive" "$tmp/help"
+done
+for gpu in A100 T4; do
+    grep -Fxq "  colab-setup --gpu $gpu --high-mem --telegram-setup --foreground --drive" "$tmp/help"
+done
+[[ ! -e "$tmp/actions" ]]
+
 check_status 2 --hermes --model
 check_status 2 --hermes --gpu L100
 check_status 2 --hermes --model 'bad;echo'
@@ -122,6 +155,10 @@ check_status 2 --gpu A100 --session foo --hermes
 check_status 2 --session a100 --high-mem
 check_status 2 --gpu L4 --high-mem
 check_status 2 --telegram --no-launch
+check_status 2 --foreground
+check_status 2 --connect --foreground
+check_status 2 --session a100 --foreground --hermes
+check_status 2 --telegram --foreground --no-launch
 check_status 2 --telegram-setup --no-launch
 check_status 2 --telegram-setup --drive-backup
 check_status 2 --drive --drive-backup
@@ -227,6 +264,18 @@ check_status 0 --drive --telegram --session a100
 grep -qx -- '--lang zh --telegram --drive' "$tmp/received"
 check_status 0 --session a100 --telegram-setup --profile coder --drive
 grep -qx -- '--lang zh --profile coder --telegram-setup --drive' "$tmp/received"
+[[ ! -e "$tmp/kernel.py" ]]
+AGENT_STATUS=7 check_status 7 --session a100 --telegram --foreground
+[[ ! -e "$tmp/kernel.py" ]]
+FAIL_KERNEL=1 check_status 45 --session a100 --telegram --foreground
+TG_BOT_TOKEN=123:private check_status 0 --session a100 --telegram-setup --foreground --profile coder --drive
+grep -qx -- '--lang zh --profile coder --telegram-setup --drive --foreground --gateway-stage prepare' "$tmp/prepared"
+grep -qx -- '--lang zh --telegram --foreground --gateway-stage run --profile coder --drive' "$tmp/received"
+if grep -Eq '123:private|TG_BOT_TOKEN|telegram-setup' "$tmp/kernel.py"; then exit 1; fi
+check_status 0 --session a100 --lang en --telegram --foreground
+grep -qx -- '--lang en --telegram --foreground --gateway-stage run' "$tmp/received"
+FAIL_SSH=1 check_status 255 --session a100 --telegram --foreground
+grep -q -- 'hermes.sh --lang zh --telegram --foreground$' "$tmp/log"
 check_status 0 --drive-restore --profile coder
 grep -qx -- '--lang zh --profile coder --drive-restore' "$tmp/received"
 if grep -qx drivemount "$tmp/actions"; then exit 1; fi

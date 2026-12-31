@@ -8,7 +8,7 @@ set -euo pipefail
 ENV_FILE=/root/colab-bot.env
 LOG=/var/log/colab-bot.log
 PID_FILE=/var/run/colab-bot.pid
-RAW=https://raw.githubusercontent.com/doubleDimple/shell-tools/master/google-colab/bot.py
+RAW=https://raw.githubusercontent.com/doubleDimple/shell-tools/master/google-colab
 
 if ! curl -sf --max-time 2 http://127.0.0.1:11434/api/version >/dev/null; then
     echo "这台机器上的 Ollama 没在 127.0.0.1:11434 听。先完成模型安装，再在 colab ssh 里运行本脚本。" >&2
@@ -18,11 +18,13 @@ fi
 if [[ ! -f "$ENV_FILE" ]]; then
     cat >"$ENV_FILE" <<'EOF'
 # Telegram 只填 TG_BOT_TOKEN 就能私聊。TG_ALLOWED_IDS 留空则谁私聊都回复。
+# TG_CHAT_GROUP_IDS 填允许 /ask@机器人用户名 的群 ID。TG_ALLOWED_IDS 非空时也限制群内提问者。
 # 企业微信必须填 BotID 和 Secret。WECOM_ALLOWED_IDS 留空时只回 userid，不调用模型。
 # 多个 ID 用英文逗号分隔。不要把这个文件提交到仓库。
 OLLAMA_MODEL=
 TG_BOT_TOKEN=
 TG_ALLOWED_IDS=
+TG_CHAT_GROUP_IDS=
 WECOM_BOT_ID=
 WECOM_BOT_SECRET=
 WECOM_ALLOWED_IDS=
@@ -60,8 +62,13 @@ SRC=${BASH_SOURCE[0]:-}
 if [[ -n "$SRC" && -f "$(dirname "$SRC")/bot.py" ]]; then
     BOT_PY="$(cd "$(dirname "$SRC")" && pwd)/bot.py"
 else
-    BOT_PY=/tmp/google-colab-bot.py
-    curl -fsSL "$RAW" -o "$BOT_PY"
+    BOT_DIR="$HOME/.config/google-colab/chat"
+    mkdir -p "$BOT_DIR"
+    BOT_PY="$BOT_DIR/bot.py"
+    curl -fsSL "$RAW/bot.py" -o "$BOT_PY"
+    if [[ -n "${TG_CHAT_GROUP_IDS:-}" ]]; then
+        curl -fsSL "$RAW/telegram_roles.py" -o "$BOT_DIR/telegram_roles.py"
+    fi
 fi
 
 DAEMON=0

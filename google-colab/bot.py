@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 # 在 Colab 虚拟机上跑，调用本机 Ollama。
-# Telegram 填了 token 就能私聊。企业微信仍按白名单。
+# Telegram 填了 token 就能私聊。群问答要显式指定 TG_CHAT_GROUP_IDS。
 # 微信走企业微信智能机器人的出站长连接。
 # 个人微信没有这种官方接口，这个脚本不登录个人微信。
 import asyncio
+import http.client
 import json
 import os
 import sys
@@ -42,6 +43,7 @@ def allowed_set(name):
 
 
 TG_ALLOWED = allowed_set("TG_ALLOWED_IDS")
+TG_CHAT_GROUPS = allowed_set("TG_CHAT_GROUP_IDS")
 WECOM_ALLOWED = allowed_set("WECOM_ALLOWED_IDS")
 
 
@@ -70,7 +72,8 @@ def http_json(url, payload, timeout):
 
 def ask_model(key, user_text):
     messages = [{"role": "system", "content": SYSTEM}]
-    messages.extend(history.get(key, []))
+    if key is not None:
+        messages.extend(history.get(key, []))
     messages.append({"role": "user", "content": user_text})
     body = {
         "model": MODEL,
@@ -82,8 +85,9 @@ def ask_model(key, user_text):
     answer = ((result.get("message") or {}).get("content") or "").strip()
     if not answer:
         answer = "模型没有返回文字。"
-    remember(key, "user", user_text)
-    remember(key, "assistant", answer)
+    if key is not None:
+        remember(key, "user", user_text)
+        remember(key, "assistant", answer)
     return answer
 
 
@@ -112,7 +116,7 @@ def chunks(text, limit):
 
 async def reply_for(key, user_text):
     global busy
-    if command(user_text) == "new":
+    if key is not None and command(user_text) == "new":
         clear_history(key)
         return "已经清空这次对话。"
     if busy is None:
@@ -126,57 +130,111 @@ def tg_api(method, payload):
     return http_json(url, payload, 60)
 
 
-def tg_send(chat_id, text):
+def tg_send(chat_id, text, reply=None):
+    options = {}
+    if reply:
+        options["reply_parameters"] = {"message_id": reply["message_id"]}
+        if reply.get("is_topic_message") and reply.get("message_thread_id"):
+            options["message_thread_id"] = reply["message_thread_id"]
     for part in chunks(text, TG_LIMIT):
-        tg_api("sendMessage", {"chat_id": chat_id, "text": part})
+        tg_api("sendMessage", {"chat_id": chat_id, "text": part, **options})
+
+
+async def telegram_message(message, bot):
+    chat = message.get("chat") or {}
+    user = message.get("from") or {}
+    user_id = str(user.get("id") or "")
+    text = message.get("text") or ""
+    if not user_id or not text.strip() or user.get("is_bot") or message.get("sender_chat"):
+        return
+    if TG_ALLOWED and user_id not in TG_ALLOWED:
+        return
+    chat_id = chat.get("id")
+    in_group = chat.get("type") in ("group", "supergroup")
+    if in_group:
+        if not bot:
+            return
+        if user_id in TG_ALLOWED and text.strip().lower() == f"/id@{bot['username'].lower()}":
+            await asyncio.to_thread(tg_send, user["id"], f"Telegram 群 ID  {chat_id}")
+            return
+        if str(chat_id) not in TG_CHAT_GROUPS:
+            return
+        from telegram_roles import group_question
+
+        reply = message.get("reply_to_message") or {}
+        text = group_question(
+            text,
+            ((e["type"], e["offset"], e["length"]) for e in message.get("entities") or ()),
+            bot["username"],
+            reply_to_bot=bool(
+                reply.get("text")
+                and (reply.get("chat") or {}).get("id") == chat_id
+                and (reply.get("from") or {}).get("id") == bot["id"]
+            ),
+        )
+        if text is None:
+            return
+        if not text or text.startswith(("/", "!")):
+            await asyncio.to_thread(tg_send, chat_id, f"请发送 /ask@{bot['username']} 你的问题。", message)
+            return
+    elif chat.get("type") == "private" and chat_id == user["id"]:
+        if command(text) == "id":
+            await asyncio.to_thread(tg_send, chat_id, f"你的 Telegram ID 是 {user_id}。")
+            return
+    else:
+        return
+    try:
+        # 群消息永远单次问答，不读取或保存私聊历史。
+        answer = await reply_for(None if in_group else "tg:" + user_id, text.strip())
+    except (OSError, http.client.HTTPException, ValueError, TypeError):
+        log("Telegram 生成失败，请检查 Ollama。")
+        answer = "模型这次没有生成成功。看一下虚拟机上的 Ollama 是否还在。"
+    if answer:
+        await asyncio.to_thread(tg_send, chat_id, answer, message if in_group else None)
+        log(f"Telegram 已回复 {user_id}")
 
 
 async def telegram_loop():
     if not TG_TOKEN:
         return
     offset = 0
+    bot = None
     log("Telegram 长轮询已开始")
     if TG_ALLOWED:
         log("Telegram 只回复 TG_ALLOWED_IDS 里的人")
     else:
         log("Telegram 未设置白名单，私聊都会调用模型")
+    if TG_CHAT_GROUPS:
+        from telegram_roles import normalize_ids
+
+        try:
+            normalize_ids(os.environ["TG_CHAT_GROUP_IDS"], groups=True)
+        except ValueError:
+            sys.exit("TG_CHAT_GROUP_IDS 只接受负数群 ID，多个 ID 用英文逗号分隔。")
+        log(f"Telegram 已配置 {len(TG_CHAT_GROUPS)} 个问答群，用 /ask@机器人用户名 提问")
+    else:
+        log("群问答未开启。普通聊天请设置 TG_CHAT_GROUP_IDS，Hermes 请使用 --telegram-setup。")
     while True:
         try:
+            if not bot and (TG_CHAT_GROUPS or TG_ALLOWED):
+                bot = (await asyncio.to_thread(tg_api, "getMe", {}))["result"]
             data = await asyncio.to_thread(
                 tg_api,
                 "getUpdates",
                 {"timeout": 50, "offset": offset, "allowed_updates": ["message"]},
             )
-        except Exception as exc:
-            log(f"Telegram 拉消息失败: {exc}")
+        except (OSError, http.client.HTTPException, KeyError, ValueError, TypeError) as exc:
+            # HTTP 错误可能带有含 token 的请求地址。
+            log(f"Telegram 拉消息失败 ({type(exc).__name__}, HTTP {getattr(exc, 'code', '—')})")
             await asyncio.sleep(5)
             continue
         for update in data.get("result") or []:
             offset = max(offset, int(update["update_id"]) + 1)
-            message = update.get("message") or {}
-            chat = message.get("chat") or {}
-            if chat.get("type") != "private":
-                continue
-            user = message.get("from") or {}
-            user_id = str(user.get("id") or "")
-            text = (message.get("text") or "").strip()
-            if not user_id or not text:
-                continue
-            chat_id = chat.get("id")
-            if TG_ALLOWED and user_id not in TG_ALLOWED:
-                log(f"Telegram 未授权 {user_id}")
-                continue
-            if command(text) == "id":
-                await asyncio.to_thread(tg_send, chat_id, f"你的 Telegram ID 是 {user_id}。")
-                continue
             try:
-                answer = await reply_for("tg:" + user_id, text)
-            except Exception as exc:
-                log(f"Telegram 生成失败: {exc}")
-                answer = "模型这次没有生成成功。看一下虚拟机上的 Ollama 是否还在。"
-            if answer:
-                await asyncio.to_thread(tg_send, chat_id, answer)
-                log(f"Telegram 已回复 {user_id}")
+                await telegram_message(update.get("message") or {}, bot)
+            except Exception as exc:  # noqa: BLE001
+                # 群内禁言、话题关闭等错误不能中断其他会话的长轮询。
+                log(f"Telegram 回复失败，检查发言权限和话题状态 ({type(exc).__name__})")
 
 
 def wecom_userid(body):
