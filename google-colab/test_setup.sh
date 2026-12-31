@@ -93,7 +93,7 @@ check_status() {
     local expected="$1" status=0
     shift
     bash setup.sh "$@" </dev/null >"$tmp/log" 2>&1 || status=$?
-    if [[ "$status" != "$expected" ]]; then
+    if [[ "$status" != "$expected" ]] || LC_ALL=C grep -q 'unbound variable' "$tmp/log"; then
         cat "$tmp/log"
         echo "Expected $expected, got $status for $*" >&2
         exit 1
@@ -113,8 +113,27 @@ check_status 2 --drive --drive-backup
 check_status 2 --drive-restore --gpu A100
 check_status 2 --drive-backup --telegram
 check_status 2 --drive --profile ../bad
+# macOS Bash 3.2 在 UTF-8 环境下可能把紧邻变量的中文标点当作变量名的一部分。
+utf8_locale=C.UTF-8
+if [[ "$OSTYPE" == darwin* ]]; then utf8_locale=en_US.UTF-8; fi
+LC_ALL="$utf8_locale" check_status 1 --gpu UNKNOWN --hermes --lang zh
+grep -Fq 'UNKNOWN（可选' "$tmp/log"
 [[ ! -e "$tmp/actions" ]]
+: >"$tmp/sessions"
+LC_ALL="$utf8_locale" check_status 1 --session a100 --telegram-setup --lang zh
+grep -Fq '当前没有运行中的机器' "$tmp/log"
+grep -Fq -- '--gpu A100' "$tmp/log"
+check_status 1 --session a100 --drive-backup
+if grep -q -- '--gpu' "$tmp/log"; then exit 1; fi
+echo '[cpu] local | Hardware: CPU | Shape: Standard | Variant: CPU' >"$tmp/sessions"
+LC_ALL="$utf8_locale" check_status 1 --telegram-setup --lang en
+grep -Fq 'No available GPU session.' "$tmp/log"
 echo '[a100] local | Hardware: A100 | Shape: Standard | Variant: GPU' >"$tmp/sessions"
+LC_ALL="$utf8_locale" check_status 1 --session h100 --telegram-setup --lang zh
+grep -Fq '会话 h100。' "$tmp/log"
+LC_ALL="$utf8_locale" check_status 1 --session h100 --telegram-setup --lang en
+grep -Fq 'named h100. Check colab sessions.' "$tmp/log"
+if grep -Eq '^(allocated|new|stop|ssh|upload|drivemount)$' "$tmp/actions"; then exit 1; fi
 check_status 0 --hermes --no-launch --lang en --profile coder --model qwen3.5:35b
 grep -qx -- '--lang en --model qwen3.5:35b --profile coder --no-launch' "$tmp/received"
 for f in menu.py hermes_colab.py hermes_drive.py telegram_roles.py remote-init.sh hermes.sh; do

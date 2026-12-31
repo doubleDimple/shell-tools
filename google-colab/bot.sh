@@ -28,7 +28,7 @@ WECOM_BOT_SECRET=
 WECOM_ALLOWED_IDS=
 EOF
     chmod 600 "$ENV_FILE"
-    echo "已写好 $ENV_FILE。填上 token 和机器人凭据后再运行一次。" >&2
+    echo "已写好 ${ENV_FILE}。填上 token 和机器人凭据后再运行一次。" >&2
     exit 1
 fi
 

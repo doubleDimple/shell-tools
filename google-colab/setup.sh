@@ -177,7 +177,7 @@ if [[ "$VRAM" == 0 ]]; then
     if [[ "$UI_LANG" == "en" ]]; then
         err "Unsupported GPU: $GPU (choose T4, L4, A100, G4, or H100)"
     else
-        err "不支持的 GPU: $GPU（可选 T4 L4 A100 G4 H100）"
+        err "不支持的 GPU: ${GPU}（可选 T4 L4 A100 G4 H100）"
     fi
     exit 1
 fi
@@ -640,8 +640,16 @@ select_session() {
         labels+=("${SESS_LABELS[$i]}  ·  ${SESS_LINES[$i]#*Hardware: }")
     done
     if [[ ${#indexes[@]} -eq 0 ]]; then
-        err "$(localize "没有可用的运行中会话 $SESSION_ARG。用 --gpu A100 指定新机器。" \
-                       "No running session matches $SESSION_ARG. Use --gpu A100 to open a VM.")"
+        if [[ ${#SESS_NAMES[@]} -eq 0 && "$DRIVE" != --drive-* ]]; then
+            err "$(localize '当前没有运行中的机器。--session 只能连接已有会话。要开机，请指定 GPU 型号，例如 --gpu A100。' \
+                            'No VMs are running. --session only connects to an existing VM. To start one, specify a GPU such as --gpu A100.')"
+        elif [[ -n "$SESSION_ARG" ]]; then
+            err "$(localize "找不到可连接的 GPU 会话 ${SESSION_ARG}。请用 colab sessions 核对会话名。" \
+                            "No available GPU session named ${SESSION_ARG}. Check colab sessions.")"
+        else
+            err "$(localize '没有可连接的 GPU 会话。请用 colab sessions 查看已有会话。' \
+                            'No available GPU session. Check colab sessions.')"
+        fi
         return 1
     fi
     if [[ ${#indexes[@]} -eq 1 ]]; then
