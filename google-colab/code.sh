@@ -56,7 +56,7 @@ fi
 setup_proxy
 need_colab
 
-if ! "$COLAB_BIN" sessions 2>/dev/null | grep -q "^\[${SESSION}\]"; then
+if ! grep -q "^\[${SESSION}\]" < <("$COLAB_BIN" sessions 2>/dev/null); then
     err "没有正在运行的会话 ${SESSION}。重新执行 setup.sh"
     exit 1
 fi
@@ -74,7 +74,7 @@ if ! ollama_up; then
         -o ServerAliveInterval=30 \
         -o ExitOnForwardFailure=yes \
         -o ConnectTimeout=40 \
-        -o "ProxyCommand=env http_proxy=${http_proxy} https_proxy=${https_proxy} HTTP_PROXY=${HTTP_PROXY} HTTPS_PROXY=${HTTPS_PROXY} ALL_PROXY=${ALL_PROXY} all_proxy=${all_proxy} ${COLAB_BIN} ssh --proxy-mode -s ${SESSION} -i ${HOME}/.ssh/id_ed25519" \
+        -o "ProxyCommand=${COLAB_BIN} ssh --proxy-mode -s ${SESSION} -i ${HOME}/.ssh/id_ed25519" \
         -i "${HOME}/.ssh/id_ed25519" \
         root@"${SESSION}" >/tmp/google-colab-tunnel.log 2>&1 &
     TUNNEL_PID=$!

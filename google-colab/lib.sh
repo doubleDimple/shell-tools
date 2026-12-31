@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2034
 # google-colab 公共函数。由 setup.sh / init.sh / code.sh source，不要直接执行。
 
 GREEN='\033[0;32m'
@@ -11,6 +12,11 @@ BRIGHT_YELLOW='\033[1;93m'
 BRIGHT_CYAN='\033[1;96m'
 NC='\033[0m'
 
+if [[ ! -t 1 || -n "${NO_COLOR:-}" ]]; then
+    GREEN="" YELLOW="" RED="" CYAN="" BOLD="" NC=""
+    BRIGHT_GREEN="" BRIGHT_CYAN="" BRIGHT_YELLOW=""
+fi
+
 # zh 或 en。setup.sh 每次运行都可以改。
 UI_LANG="${UI_LANG:-zh}"
 
@@ -20,7 +26,6 @@ t() {
     if [[ "$UI_LANG" == "en" ]]; then
         case "$key" in
             empty_input) printf 'This cannot be empty. Try again.' ;;
-            proxy_off) printf 'The local proxy is off. Start Clash Verge or Furious.' ;;
             colab_missing) printf 'colab was not found: %s' "$1" ;;
             colab_run_setup) printf 'Run setup.sh first. It installs Colab and signs in.' ;;
             no_python_dist) printf 'No usable Python 3.10–3.12, and there is no prebuilt package for this system.' ;;
@@ -43,7 +48,6 @@ t() {
     else
         case "$key" in
             empty_input) printf '不能为空，请重新输入' ;;
-            proxy_off) printf '本机代理没开。先打开 Clash Verge 或 Furious。' ;;
             colab_missing) printf '找不到 colab：%s' "$1" ;;
             colab_run_setup) printf '先运行 setup.sh，它会安装并登录' ;;
             no_python_dist) printf '没有能用的 Python 3.10–3.12，当前系统也没有现成的安装包' ;;
@@ -66,22 +70,45 @@ t() {
     fi
 }
 
-info() { echo -e "${CYAN}[INFO]${NC} $*"; }
+info() { printf '%b[INFO]%b %s\n' "$CYAN" "$NC" "$*"; }
 
-repeat_char() {
-    local char="$1" count="$2" i out=""
-    for ((i=0; i<count; i++)); do
-        out+="$char"
-    done
-    printf '%s' "$out"
-}
-ok()   { echo -e "${GREEN}[OK]${NC} $*"; }
-warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
-err()  { echo -e "${RED}[ERR]${NC} $*" >&2; }
+ok()   { printf '%b[OK]%b %s\n' "$GREEN" "$NC" "$*"; }
+warn() { printf '%b[WARN]%b %s\n' "$YELLOW" "$NC" "$*"; }
+err()  { printf '%b[ERR]%b %s\n' "$RED" "$NC" "$*" >&2; }
 
 CONFIG_DIR="${HOME}/.config/google-colab"
 CONFIG_FILE="${CONFIG_DIR}/config"
 COLAB_BIN="${COLAB:-${HOME}/.local/bin/colab}"
+
+# 快照和本机启动器共用同一组文件。独立运行 init.sh 时允许没有管理界面。
+copy_colab_files() {
+    local src="$1" dest="$2" file
+    mkdir -p "$dest"
+    for file in lib.sh setup.sh init.sh code.sh remote-init.sh alloc.py \
+                hermes.sh hermes_colab.py menu.py bot.sh bot.py README.md; do
+        if [[ -f "$src/$file" ]]; then
+            cp "$src/$file" "$dest/$file"
+        fi
+    done
+}
+
+# 远程结果是三项模型名，不能在本机作为 shell 脚本执行。
+load_model_result() {
+    local key tag base="" chat="" code=""
+    while IFS='=' read -r key tag; do
+        [[ "$tag" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.:/-]*$ ]] || return 1
+        case "$key" in
+            BASE_MODEL) base="$tag" ;;
+            CHAT_MODEL) chat="$tag" ;;
+            CODE_MODEL) code="$tag" ;;
+            *) return 1 ;;
+        esac
+    done <"$1"
+    [[ -n "$base" && -n "$chat" && -n "$code" ]] || return 1
+    BASE_MODEL="$base"
+    CHAT_MODEL="$chat"
+    CODE_MODEL="$code"
+}
 
 ask() {
     local prompt="$1" default="${2:-}" var
@@ -116,8 +143,8 @@ setup_proxy() {
         http_url="http://127.0.0.1:10809"
         socks_url="socks5h://127.0.0.1:10808"
     else
-        err "$(t proxy_off)"
-        exit 1
+        # Colab CLI 也能在直连或已有系统代理的环境运行。
+        return 0
     fi
     export http_proxy="$http_url" https_proxy="$http_url"
     export HTTP_PROXY="$http_url" HTTPS_PROXY="$http_url"

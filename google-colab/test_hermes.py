@@ -1,0 +1,222 @@
+"""Offline tests. No Colab account, model download or Telegram connection needed."""
+
+import contextlib
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import yaml
+
+import hermes_colab as agent
+
+
+class AgentTests(unittest.TestCase):
+    def setUp(self):
+        environment = patch.dict(os.environ, {})
+        environment.start()
+        self.addCleanup(environment.stop)
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        for key, value in (
+            ("ROOT", self.root),
+            ("BOT_ENV", self.root / "bot.env"),
+            ("WORKSPACE", self.root / "content"),
+        ):
+            override = patch.object(agent, key, value)
+            override.start()
+            self.addCleanup(override.stop)
+        agent.WORKSPACE.mkdir()
+        self.metadata = {
+            "qwen3:14b": {"capabilities": ["tools"], "model_info": {"qwen3.context_length": 40960}},
+            "qwen3.5:35b": {"capabilities": ["tools"], "model_info": {"qwen35.context_length": 262144}},
+            "chat:latest": {"capabilities": ["completion"]},
+        }
+        self.tags = dict.fromkeys(self.metadata, "abcdef1234567")
+        self.tools = [{"function": {"name": "colab_check", "arguments": '{"value": 7}'}}]
+        self.created = []
+        self.serving_context = agent.CONTEXT
+        fake = patch.object(agent, "api", side_effect=self.api)
+        fake.start()
+        self.addCleanup(fake.stop)
+
+    def api(self, path, body=None, **kwargs):
+        if path == "/api/tags":
+            return {"models": [{"name": tag, "digest": value} for tag, value in self.tags.items()]}
+        if path == "/api/show":
+            return self.metadata[body["model"]]
+        if path == "/api/create":
+            self.created.append(body)
+            self.tags[body["model"]] = "alias-digest"
+            return {"status": "success"}
+        if path == "/v1/chat/completions":
+            self.current = body["model"]
+            return {"choices": [{"message": {"tool_calls": self.tools}}]}
+        if path == "/api/ps":
+            return {"models": [{"name": self.current, "context_length": self.serving_context}]}
+        self.fail(path)
+
+    def run_agent(self, *args):
+        with (
+            patch.object(sys, "platform", "linux"),
+            patch.object(sys, "argv", ["hermes.sh", "--no-launch", *args]),
+            patch.object(agent, "gpu_info", return_value=("A100", 40536)),
+            patch.object(agent, "install_hermes") as install,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            agent.main()
+            install.assert_called_once()
+
+    def test_reuse_compatible_only_and_preserve_configuration(self):
+        self.tags["qwen3-14b-code:latest"] = "synthetic"
+        self.tags["colab-hermes-prev:hash"] = "synthetic"
+        config = self.root / "config.yaml"
+        original = "model: old\nmemory:\n  enabled: true\nterminal:\n  timeout: 99\n"
+        config.write_text(original)
+        env = self.root / ".env"
+        env.write_text("MY_KEY=kept\nGATEWAY_ALLOW_ALL_USERS=true\nTELEGRAM_ALLOW_ALL_USERS=true\n")
+        with patch.dict(os.environ, {}, clear=False), patch.object(subprocess, "run") as run:
+            self.run_agent()
+            self.run_agent()
+            run.assert_not_called()
+        self.assertEqual(len(self.created), 1)
+        self.assertEqual(self.created[0]["from"], "qwen3.5:35b")
+        self.assertEqual(self.created[0]["parameters"], {"num_ctx": 64000})
+        data = yaml.safe_load(config.read_text())
+        self.assertEqual(data["model"]["default"], self.created[0]["model"])
+        self.assertEqual(data["model"]["base_url"], "http://127.0.0.1:11434/v1")
+        self.assertEqual(data["terminal"]["timeout"], 99)
+        self.assertTrue(data["memory"]["enabled"])
+        self.assertFalse(data["gateway"]["allow_all_users"])
+        self.assertEqual((self.root / "config.yaml.pre-colab").read_text(), original)
+        self.assertIn("MY_KEY=kept", env.read_text())
+        self.assertNotIn("USERS=true", env.read_text())
+        self.assertEqual(env.stat().st_mode & 0o777, 0o600)
+
+    def test_invalid_model_and_tool_replies_do_not_overwrite_config(self):
+        config = self.root / "config.yaml"
+        config.write_text("model: old\n")
+        for model in ["qwen3:14b", "chat", "x;false", "../bad", "bad:cloud"]:
+            with self.subTest(model=model), self.assertRaises(agent.SetupError):
+                self.run_agent("--model", model)
+        self.serving_context = 8192
+        with self.assertRaisesRegex(agent.SetupError, "8192"):
+            self.run_agent()
+        self.serving_context = agent.CONTEXT
+        for tools in ([], [{"function": {"name": "colab_check", "arguments": "wrong"}}]):
+            self.tools = tools
+            with self.assertRaises(agent.SetupError):
+                self.run_agent()
+        self.assertEqual(config.read_text(), "model: old\n")
+        self.assertFalse((self.root / ".env").exists())
+
+    def test_profiles_and_telegram(self):
+        home = self.root / "profiles" / "dev"
+        home.mkdir(parents=True)
+        (home / "config.yaml").write_text("model: old")
+        (self.root / "active_profile").write_text("dev")
+        self.assertEqual(agent.select_profile("", False), ("dev", home))
+        with self.assertRaises(agent.SetupError):
+            agent.select_profile("../dev", False)
+        with patch.dict(os.environ, {}, clear=True), patch.object(sys.stdin, "isatty", return_value=False):
+            settings = {"TG_BOT_TOKEN": "123:abc_DEF"}
+            for ids in ("", "*", "-42", "1,bob"):
+                settings["TG_ALLOWED_IDS"] = ids
+                with self.assertRaises(agent.SetupError):
+                    agent.telegram_settings(home, settings)
+            settings["TG_ALLOWED_IDS"] = "42, 73"
+            telegram = agent.telegram_settings(home, settings)
+            agent.configure(home, "model", telegram)
+        self.assertFalse((self.root / "config.yaml").exists())
+        self.assertEqual(agent.env_values(home / ".env")["TELEGRAM_ALLOWED_USERS"], "42,73")
+        self.assertNotIn("abc_DEF", (home / "config.yaml").read_text())
+
+    def test_gateway_needs_a_live_connected_telegram(self):
+        state = self.root / "gateway_state.json"
+        with patch.object(subprocess, "Popen") as launch, patch.object(agent.time, "sleep"):
+            child = launch.return_value
+            child.pid = 42
+            child.poll.return_value = None
+            state.write_text(
+                json.dumps(
+                    {"pid": 41, "gateway_state": "running", "platforms": {"telegram": {"state": "connected"}}}
+                )
+            )
+            with self.assertRaises(agent.SetupError):
+                agent.start_gateway("default")
+            child.terminate.assert_called_once()
+            state.write_text(
+                json.dumps(
+                    {"pid": 42, "gateway_state": "running", "platforms": {"telegram": {"state": "connected"}}}
+                )
+            )
+            agent.start_gateway("default")
+            child.terminate.assert_called_once()
+
+    def test_model_fallback(self):
+        self.assertEqual(agent.recommended_model(40536), "qwen3.5:35b")
+        self.assertEqual(agent.recommended_model(81200), "qwen3.5:35b")
+        self.assertEqual(agent.recommended_model(23034), "qwen3.5:9b")
+        self.assertEqual(agent.select_model({}, [], "small", False, "GPU"), "small")
+
+    def test_official_empty_gateway_and_invalid_yaml(self):
+        config = self.root / "config.yaml"
+        config.write_text("gateway:\n  # defaults\nterminal:\n  backend: ssh\n  cwd: /repo\n")
+        agent.configure(self.root, "alias", {})
+        result = yaml.safe_load(config.read_text())
+        self.assertFalse(result["gateway"]["allow_all_users"])
+        self.assertEqual(result["terminal"], {"backend": "ssh", "cwd": "/repo"})
+        for invalid in ("model: [", "gateway: wrong", "terminal: []"):
+            config.write_text(invalid)
+            with self.assertRaises(agent.SetupError):
+                agent.configure(self.root, "alias", {})
+            self.assertEqual(config.read_text(), invalid)
+
+    def test_start_ollama_only_when_connection_refused(self):
+        failure = agent.SetupError("offline")
+        failure.__cause__ = agent.urllib.error.URLError(ConnectionRefusedError())
+        with (
+            patch.object(agent, "installed_models", side_effect=[failure, self.tags]),
+            patch.object(subprocess, "run") as run,
+        ):
+            self.assertEqual(agent.ensure_ollama(), self.tags)
+            self.assertIn("--ollama-only", run.call_args.args[0])
+        with (
+            patch.object(agent, "installed_models", side_effect=agent.SetupError("timeout")),
+            patch.object(subprocess, "run") as run,
+        ):
+            with self.assertRaises(agent.SetupError):
+                agent.ensure_ollama()
+            run.assert_not_called()
+
+    def test_fresh_hermes_and_model_download(self):
+        del self.tags["qwen3.5:35b"]
+
+        def run(cmd, **kwargs):
+            if cmd[0] == "ollama":
+                self.tags[cmd[2]] = "abcdef123456"
+            elif cmd[0] == "bash":
+                self.assertIn("--non-interactive", cmd)
+
+        with (
+            patch.object(subprocess, "run", side_effect=run) as runner,
+            patch.object(agent.shutil, "which", side_effect=[None, "/bin/hermes"]),
+            patch.object(sys, "platform", "linux"),
+            patch.object(agent, "gpu_info", return_value=("A100", 40536)),
+            patch.object(sys, "argv", ["hermes.sh", "--no-launch"]),
+        ):
+            agent.main()
+            self.assertEqual(
+                [item.args[0][0] for item in runner.call_args_list], ["ollama", "curl", "bash", "hermes"]
+            )
+            self.assertEqual(self.created[0]["from"], "qwen3.5:35b")
+
+
+if __name__ == "__main__":
+    unittest.main()

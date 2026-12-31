@@ -1,8 +1,75 @@
-# google-colab
+# Google Colab · Ollama 和 Hermes Agent
 
-在本机开一台 Google Colab GPU，装上 Ollama 和选中的开源模型。登录后自己聊天，或者用这台机器改本机项目里的代码。
+在外部电脑或 Colab VM 内运行 `setup.sh`，选择开机、管理会话、安装模型、进入智能体，或用 Colab 的模型编辑本机项目。GPU 空闲时也会扣计算单元，用完记得运行 `colab stop -s 会话名`。
 
-机器没有公网地址。大约 24 小时会被回收，磁盘一起清空。同一个 `setup.sh` 会自己判断是在 GPU 上还是在外面的电脑上，再用配置界面把 Hermes 装到这台 GPU 上。智能体用这台机器上的模型。空闲也按小时扣计算单元，不用就 `colab stop`。
+## 一键运行 Hermes Agent（爱马仕）
+
+**已经有一台 GPU**，从仓库根目录运行以下命令。它只连接运行中的会话，安装并验证后直接进入 Hermes 终端。无需云模型 API key 或 Telegram token。
+
+```bash
+bash google-colab/setup.sh --hermes
+```
+
+**已有多台 GPU**，用 `--session` 指定会话。**需要开机**，用 `--gpu` 创建或复用同名会话。机器开着会持续计费。开机时可用的型号见 [Colab CLI 的说明](https://github.com/googlecolab/google-colab-cli/blob/main/docs/01_session_management.md)。
+
+```bash
+# 在已有 a100 上运行指定模型。未安装时会下载。
+bash google-colab/setup.sh --hermes --session a100 --model qwen3.5:35b
+
+# 从开机到进入智能体
+bash google-colab/setup.sh --gpu A100 --hermes
+bash google-colab/setup.sh --gpu H100 --hermes
+
+# 复用已经创建的 Hermes 智能体，保留它的技能和记忆
+bash google-colab/setup.sh --hermes --session a100 --profile coder
+
+# 只做安装与测试，适合非交互脚本
+bash google-colab/setup.sh --hermes --no-launch
+```
+
+**已经在 GPU 的 SSH 窗口里**，在有脚本的目录中运行 `bash setup.sh --hermes` 或 `bash hermes.sh`。从外部电脑启动遇到 HTTP 429，说明已有 SSH 占用连接。可以在已有窗口执行脚本打印的解包命令，或退出旧连接后重试。脚本不会强行断开旧连接。
+
+新机器选择 Hermes 时只安装智能体所需的组件。想加装 `chat`、`colab-code` 和测速工具，可以回到控制台选择「给运行中的机器安装模型」。
+
+安装后可在 GPU 上重新进入。用 `hermes profile list` 查看已有智能体，`hermes -p coder --cli` 打开名叫 `coder` 的智能体。使用默认智能体时执行以下命令。如果命令暂时不在 PATH 中，可用 `~/.local/bin/hermes`。
+
+```bash
+cd /content
+hermes -p default --cli
+```
+
+试着让它做一个可以核对结果的任务。
+
+> 查看当前 GPU 型号、显存占用和 /content 的剩余磁盘空间，整理成 Markdown 表格保存到 /content/gpu-report.md，再读回文件确认内容。
+
+Hermes 默认可使用终端、文件和技能等[工具集](https://hermesagent.com/docs/reference/toolsets-reference)。命令在 Colab 虚拟机上执行，默认工作目录为 `/content`。保留 Hermes 自带的操作确认。首次安装跳过浏览器和桌面控制组件，部分联网工具另需凭据。
+
+### 模型怎么选
+
+- 优先复用已安装、支持工具调用且上下文足够的原始模型。交互菜单可选模型和已有智能体。命令行用 `--model` 明确指定一个标签。指定的模型不兼容时会报错，不会悄悄换模型。
+- [Hermes 官方 Ollama 指南](https://hermesagent.com/docs/guides/local-ollama-setup) 要求至少 64,000 个上下文 token。部分 [Qwen3 标签](https://ollama.com/library/qwen3/tags) 只有 40K。聊天、写代码仍可继续使用原模型。
+- 自动选择时，如果没有兼容的本地模型，脚本按 `nvidia-smi` 读取的总显存推荐并下载 [Qwen3.5](https://ollama.com/library/qwen3.5/tags)。A100 40GB、80GB 和 H100 默认用 `qwen3.5:35b`，较小的 GPU 用 `qwen3.5:9b`。当前空闲显存不足时，可以指定 `--model qwen3.5:9b`。
+- 脚本为所选模型创建 `colab-hermes-…-64k` 别名，共用权重。原来的 `chat`、`colab-code` 和 Ollama 全局上下文不变。切换模型时 Ollama 可能卸载上一个模型。安装期间会请求一次无副作用的测试工具，检查返回结构和 `/api/ps` 的实际上下文，不执行模型返回的命令。
+- 通过[官方安装脚本](https://hermesagent.com/docs/getting-started/installation)安装 Hermes。已有安装直接复用。首次修改所选智能体的 `config.yaml` 时备份为同目录下的 `config.yaml.pre-colab`。原有自定义终端后端保留。配置和记忆在会话被回收后会丢失。
+
+### 可选的 Telegram 网关
+
+```bash
+bash google-colab/setup.sh --telegram --session a100
+```
+
+在 GPU 终端输入 BotFather 给的 token 和你的 Telegram 数字用户 ID。输入 token 时隐藏内容。多个 ID 用英文逗号分隔。也可以预先将 `TG_BOT_TOKEN` 和 `TG_ALLOWED_IDS` 写入 GPU 上权限为 `600` 的 `/root/colab-bot.env`，参见 [bot.env.example](bot.env.example)。脚本在 GPU 上读取凭据并写入所选智能体的 `.env`，不会将凭据下载到外部电脑。
+
+网关可以在虚拟机上执行命令。请只授权自己的账号。旧版只填 token 的配置需要补充 ID。已有智能体请同时检查 [Telegram 授权](https://hermesagent.com/docs/user-guide/messaging/telegram)和之前批准的配对。普通聊天机器人与 Hermes 不可同时使用同一 token。网关确认 Telegram 已连接后，即可退出 SSH。
+
+```bash
+# 在 GPU 上运行
+hermes gateway status
+tail -n 40 ~/.hermes/logs/colab-gateway.log
+hermes gateway stop
+```
+
+停止网关不会关闭 GPU。企业微信普通聊天仍使用 `bot.sh` 和 `bot.env.example`。
 
 ## 这台机器能做什么
 
@@ -34,7 +101,7 @@ Colab 条款禁止文件托管、媒体分发，以及和交互式计算无关�
 | G4 | 96GB | 12.35 | 3 天 | `llama3.1:70b`。中文和代码可改 `qwen3:32b` |
 | H100 | 80GB | 约 18 | 2 天 | `llama3.1:70b`。中文和代码可改 `qwen3:32b` |
 
-40GB 及以上的上下文是 16384，更小的卡是 8192。`colab-code` 一次只加入正在改的文件。
+普通模型安装在 40GB 及以上使用 16384 上下文，更小的卡使用 8192。`colab-code` 一次只加入正在改的文件。
 
 Qwen3 会再生成一个关掉推理的编程模型，避免思考文字混进代码。
 
@@ -64,15 +131,15 @@ bash google-colab/setup.sh
 
 脚本先看自己跑在哪。在 Colab GPU 上（Linux，有 `/content`，并且有显卡或 Colab 的标记）直接打开配置界面。在 Mac 或其他电脑上，也是同一个界面，配置写到正在运行的 GPU 上。带 `--gpu`、`--model` 或 `--all` 时跳过界面，按参数安装。
 
-界面用方向键移动，回车确认，`q` 返回。推荐项是快速配置：选这台 GPU 上的模型，再安装 Hermes。智能体就跑在这台 GPU 上，用选中的模型。Telegram 只填 token。还没有 GPU 时，第一项是开机并安装模型。
+界面用方向键或 j/k 移动，回车确认，`q` 取消。第一项启用 Hermes，第二项连接 Telegram。没有运行中的机器时先选择 GPU。只需聊天和编程时，选「会话管理」开机，或给已有机器安装模型。
 
 外面的电脑上，没有 `colab` 命令会自动安装到 `~/.local/bin/colab`。已经安装了就检查是否登录；没登录就走 Colab 自己的授权：终端里给出链接，用浏览器登录后把授权码粘贴回来。
 
 配置界面默认是中文。`--lang en` 改成英文。
 
-选「开机并安装模型」时，已经有机器会先问连接、终止，还是新开。一台机器直接回车就是连接。`k` 终止一台，`a` 全部终止，终止前会再确认一次，因为磁盘会清空。
+选「会话管理」时，已经有机器会先问连接、终止，还是新开。一台机器直接回车就是连接。`k` 终止一台，`a` 全部终止，终止前会再确认一次，因为磁盘会清空。
 
-新开时先选显卡。每一项标着每小时扣掉的计算单元。选 A100 时还会问要不要 80GB 高内存。机器开出来之后，再按实际显卡列模型。第一项是默认模型，直接回车就装它。
+新开时先选显卡。每一项标着每小时扣掉的计算单元。A100 标准版和 80GB 高内存版分开列出。机器开出来之后，再按实际显卡列模型。第一项是默认模型，直接回车就装它。
 
 不交互：
 
@@ -113,22 +180,14 @@ colab-code --tunnel
 
 接口是 `http://127.0.0.1:11434/v1`。这个窗口不要关。模型名是安装时生成的编程模型，例如 `qwen3-32b-code`。
 
-## 手机上的 Hermes
+## 离线检查
 
-在配置界面里选「快速配置」。Hermes 装在这台 Colab GPU 上，智能体就是这台机器上选中的模型。只填 `TG_BOT_TOKEN`，不用填用户 ID。问 token 时输入不显示。机器上已经有 `/root/colab-bot.env` 就直接安装。
-
-谁知道这个机器人用户名，谁都能让它在这台虚拟机上执行命令。安装时会按上下文 64000 重启本机 Ollama。A100 40GB 跑 `qwen3:32b` 可能放不下，放不下就在配置里改 `HERMES_MODEL=qwen3:14b`。
-
-也可以在虚拟机里运行：
+在项目的 `google-colab` 目录运行。Python 测试需要 Python 3.10+ 和 PyYAML。测试只用临时目录和模拟接口。
 
 ```bash
-colab ssh -s a100
-bash <(curl -fsSL https://raw.githubusercontent.com/doubleDimple/shell-tools/master/google-colab/hermes.sh) --daemon
+bash test_setup.sh
+python3 -m unittest -v test_hermes
 ```
-
-企业微信仍走 `bot.sh`：工作台 → 智能机器人 → API 模式 → 使用长连接，把 BotID 和 Secret 写进同一个配置文件。允许名单留空时只回 userid，不调用模型。不要和 Hermes 同时占用同一个 Telegram token。个人微信没有这种官方接口。
-
-配置示例在 `bot.env.example`。填好的 `/root/colab-bot.env` 不要提交。Hermes 开着，计算单元也继续扣。机器回收后 Hermes 和记忆一起清掉，要重新运行。
 
 ## 常用命令
 

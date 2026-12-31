@@ -13,24 +13,15 @@ DIR=$(cd "$(dirname "$SRC")" 2>/dev/null && pwd || true)
 if [[ -z "${COLAB_INIT_SOURCE:-}" && -n "$DIR" ]]; then
     export COLAB_INIT_SOURCE="$DIR"
 fi
-if [[ -z "${COLAB_INIT_SNAPSHOT:-}" && -n "$DIR" && -f "$DIR/lib.sh" && -f "$DIR/remote-init.sh" ]]; then
-    snap=$(mktemp -d "${TMPDIR:-/tmp}/google-colab-init.XXXXXX")
-    cp "$DIR/lib.sh" "$DIR/init.sh" "$DIR/remote-init.sh" "$DIR/code.sh" "$snap/"
-    if [[ -f "$DIR/setup.sh" ]]; then
-        cp "$DIR/setup.sh" "$snap/"
-    fi
-    if [[ -f "$DIR/alloc.py" ]]; then
-        cp "$DIR/alloc.py" "$snap/"
-    fi
-    if [[ -f "$DIR/README.md" ]]; then
-        cp "$DIR/README.md" "$snap/"
-    fi
-    chmod 755 "$snap/init.sh" "$snap/code.sh" "$snap/remote-init.sh"
-    export COLAB_INIT_SNAPSHOT=1
-    exec bash "$snap/init.sh" "$@"
-fi
 # shellcheck disable=SC1091
 source "$DIR/lib.sh"
+if [[ -z "${COLAB_INIT_SNAPSHOT:-}" && -n "$DIR" && -f "$DIR/lib.sh" && -f "$DIR/remote-init.sh" ]]; then
+    snap=$(mktemp -d "${TMPDIR:-/tmp}/google-colab-init.XXXXXX")
+    trap 'rm -rf "$snap"' EXIT
+    copy_colab_files "$DIR" "$snap"
+    COLAB_INIT_SNAPSHOT=1 bash "$snap/init.sh" "$@"
+    exit 0
+fi
 
 # tag|最低显存GB|中文说明|English。和 setup.sh 的菜单保持一致。
 CATALOG=(
@@ -50,6 +41,7 @@ CATALOG=(
     "mistral:7b|16|Mistral 7B|Mistral 7B"
     "gemma4:26b|24|Gemma 4 26B MoE|Gemma 4 26B MoE"
     "gpt-oss:20b|24|gpt-oss 20B，需要 FP4，这几张卡大多跑不好|gpt-oss 20B, needs FP4 and is a poor fit on these GPUs"
+    "qwen3.5:35b|40|Qwen3.5 35B MoE，适合 Hermes 工具调用|Qwen3.5 35B MoE, for Hermes tool calls"
     "qwen3:32b|40|Qwen3 32B Q4，约 20GB|Qwen3 32B Q4, about 20GB"
     "llama3.1:70b|80|Llama 3.1 70B Q4|Llama 3.1 70B Q4"
 )
@@ -348,9 +340,7 @@ apply_session_line() {
     GPU=$(printf '%s' "$hw" | tr '[:lower:]' '[:upper:]')
     VRAM=$(gpu_vram "$GPU")
     # 会话里已经写了显卡时，后面不再用 --vram 覆盖。
-    HIGH_MEM=0
     if [[ "$shape" == *High-RAM* ]]; then
-        HIGH_MEM=1
         if [[ "$GPU" == "A100" ]]; then
             VRAM=80
         fi
@@ -361,7 +351,7 @@ apply_session_line() {
 }
 
 pick_session() {
-    local i choice target gpu_count=0 gpu_index=0
+    local i choice gpu_count=0 gpu_index=0
     load_session_lines
     if [[ -n "$SESSION_ARG" ]]; then
         for i in "${!SESS_NAMES[@]}"; do
@@ -492,13 +482,7 @@ install_aider() {
 sync_launcher() {
     mkdir -p "$CONFIG_DIR" "${HOME}/.local/bin"
     if [[ "$DIR" != "$CONFIG_DIR" ]]; then
-        cp "$DIR/lib.sh" "$DIR/code.sh" "$DIR/remote-init.sh" "$DIR/init.sh" "$CONFIG_DIR/"
-        if [[ -f "$DIR/setup.sh" ]]; then
-            cp "$DIR/setup.sh" "$CONFIG_DIR/"
-        fi
-        if [[ -f "$DIR/alloc.py" ]]; then
-            cp "$DIR/alloc.py" "$CONFIG_DIR/"
-        fi
+        copy_colab_files "$DIR" "$CONFIG_DIR"
     fi
     cat >"${HOME}/.local/bin/colab-code" <<EOF
 #!/bin/bash
@@ -536,6 +520,7 @@ if [[ "${GPU_KNOWN:-0}" != 1 ]]; then
         GPU=$(printf '%s' "$GPU_ARG" | tr '[:lower:]' '[:upper:]')
         VRAM=$(gpu_vram "$GPU")
     fi
+    if [[ "$GPU" == A100 && "$HIGH_MEM" == 1 ]]; then VRAM=80; fi
     if [[ -n "$VRAM_ARG" ]]; then
         VRAM=$VRAM_ARG
     fi
@@ -635,7 +620,7 @@ if [[ "$UI_LANG" == "en" ]]; then
 else
     info "在机器上安装环境并下载模型。模型大约几 GB 到几十 GB。"
 fi
-printf '%s\n' '!bash /tmp/remote-init.sh' | "$COLAB_BIN" exec -s "$SESSION" --timeout 0
+printf '%s\n' 'import subprocess; subprocess.run(["bash", "/tmp/remote-init.sh"], check=True)' | "$COLAB_BIN" exec -s "$SESSION" --timeout 0
 
 RESULT=$(mktemp)
 if ! "$COLAB_BIN" download -s "$SESSION" /tmp/google-colab-result.env "$RESULT" >/dev/null; then
@@ -647,8 +632,11 @@ if ! "$COLAB_BIN" download -s "$SESSION" /tmp/google-colab-result.env "$RESULT" 
     fi
     exit 1
 fi
-# shellcheck disable=SC1090
-source "$RESULT"
+if ! load_model_result "$RESULT"; then
+    rm -f "$RESULT"
+    err "虚拟机模型配置无效 / Invalid model result from the VM"
+    exit 1
+fi
 rm -f "$RESULT"
 
 install_aider

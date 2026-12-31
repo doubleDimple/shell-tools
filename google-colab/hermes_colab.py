@@ -1,0 +1,608 @@
+"""在运行 Ollama 的 Colab 上安装、配置和启动 Hermes Agent。"""
+
+import argparse
+import getpass
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+from menu import choose
+
+ROOT = Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes").expanduser()
+if ROOT.parent.name == "profiles":
+    ROOT = ROOT.parent.parent
+WORKSPACE = Path("/content")
+BOT_ENV = Path.home() / "colab-bot.env"
+URL = "http://127.0.0.1:11434"
+CONTEXT = 64000
+INSTALLER = "https://hermes-agent.nousresearch.com/install.sh"
+TAG = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.:/-]*")
+PROFILE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+LANG = "zh"
+
+
+class SetupError(Exception):
+    pass
+
+
+def tr(zh, en):
+    return en if LANG == "en" else zh
+
+
+def info(text):
+    print(f"  → {text}", flush=True)
+
+
+def pick(title, detail, names):
+    index = choose(title, detail, names, LANG)
+    if index < 0:
+        raise SystemExit(0)
+    return index
+
+
+def read_text(path):
+    try:
+        return path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return ""
+
+
+def write_private(path, text):
+    """同目录替换，避免中断时只剩半份配置。"""
+    if path.is_symlink():
+        raise SetupError(tr(f"请先检查符号链接 {path}", f"Check symlink {path} first"))
+    if path.exists() and read_text(path) == text:
+        path.chmod(0o600)
+        return
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, encoding="utf-8", delete=False) as handle:
+        handle.write(text)
+    try:
+        os.replace(handle.name, path)
+    finally:
+        Path(handle.name).unlink(missing_ok=True)
+
+
+def env_values(path):
+    # 只读取普通 KEY=VALUE。旧版脚本用 source 会执行文件里的命令。
+    values = {}
+    for line in read_text(path).splitlines():
+        key, sep, value = line.strip().removeprefix("export ").partition("=")
+        if sep and key and not key.startswith("#"):
+            values[key.strip()] = value.strip().strip("\"'")
+    return values
+
+
+def patch_env(path, updates):
+    lines = []
+    for line in read_text(path).splitlines():
+        key = line.strip().removeprefix("export ").partition("=")[0].strip()
+        if key not in updates:
+            lines.append(line)
+    lines.extend(f"{key}={value}" for key, value in updates.items())
+    write_private(path, "\n".join(lines) + "\n")
+
+
+def gpu_info():
+    try:
+        data = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        )
+        name, mem = data.splitlines()[0].rsplit(",", 1)
+        return name.strip(), int(mem)
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        return tr("显存未知", "VRAM unknown"), 0
+
+
+def recommended_model(memory_mib):
+    # A100 40/80 GB、H100 和更大的卡。按实际显存分档，兼容新型号。
+    return "qwen3.5:35b" if memory_mib >= 35000 else "qwen3.5:9b"
+
+
+def api(path, body=None, timeout=15):
+    request = urllib.request.Request(
+        URL + path,
+        data=json.dumps(body).encode() if body is not None else None,
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(
+            request, timeout=timeout
+        ) as response:
+            data = json.load(response)
+    except urllib.error.HTTPError as exc:
+        detail = exc.read(400).decode(errors="replace")
+        raise SetupError(f"Ollama {path} · HTTP {exc.code} {detail}") from exc
+    except (OSError, ValueError) as exc:
+        raise SetupError(f"Ollama {path} · {exc}") from exc
+    if not isinstance(data, dict) or data.get("error"):
+        raise SetupError(f"Ollama {path} · {str(data)[:300]}")
+    return data
+
+
+def validate_tag(tag):
+    if not TAG.fullmatch(tag) or ".." in tag or tag.lower().endswith((":cloud", "-cloud")):
+        raise SetupError(tr("请输入本地 Ollama 模型标签", "Expected a local Ollama model tag"))
+    return tag if ":" in tag.rsplit("/", 1)[-1] else tag + ":latest"
+
+
+def incompatibility(meta):
+    if meta.get("remote_model") or meta.get("remote_host"):
+        return tr("云端模型", "cloud model")
+    if "tools" not in meta.get("capabilities", []):
+        return tr("不支持工具调用", "no tool calling")
+    details = meta.get("model_info", {})
+    arch = details.get("general.architecture")
+    limit = details.get(f"{arch}.context_length")
+    if not limit:
+        limit = next(
+            (v for k, v in details.items() if k.endswith(".context_length") and "vision" not in k), None
+        )
+    if limit and int(limit) < CONTEXT:
+        return tr(f"上下文只有 {limit}", f"context only {limit}")
+    return ""
+
+
+def installed_models():
+    entries = api("/api/tags").get("models")
+    if not isinstance(entries, list):
+        raise SetupError(tr("Ollama 模型列表格式错误", "Invalid Ollama model list"))
+    return {entry["name"]: entry["digest"] for entry in entries}
+
+
+def ensure_ollama():
+    try:
+        return installed_models()
+    except SetupError as error:
+        # 只在端口未监听时启动。已有服务超时、返回异常或正在加载时不重启。
+        if not isinstance(getattr(error.__cause__, "reason", None), ConnectionRefusedError):
+            raise
+    init = Path(__file__).with_name("remote-init.sh")
+    subprocess.run(["bash", str(init), "--ollama-only", "--lang", LANG], check=True)
+    return installed_models()
+
+
+def select_model(installed, preferred, recommended, interactive, gpu):
+    candidates = [
+        tag
+        for tag in installed
+        if not tag.startswith("colab-hermes-") and not tag.split(":")[0].endswith("-code")
+    ]
+    candidates.sort(
+        key=lambda tag: (
+            tag not in preferred,
+            preferred.index(tag) if tag in preferred else len(preferred),
+            tag != recommended,
+        )
+    )
+    usable = []
+    for tag in candidates:
+        reason = incompatibility(api("/api/show", {"model": tag}))
+        if reason:
+            info(tr(f"跳过 {tag}（{reason}）", f"Skipping {tag} ({reason})"))
+        else:
+            usable.append(tag)
+            if not interactive:
+                return tag
+    if not interactive:
+        return recommended
+    options = [tr(f"{name}   已安装", f"{name}   installed") for name in usable]
+    for tag in dict.fromkeys([recommended, "qwen3.5:9b"]):
+        if tag not in installed:
+            options.append(tr(f"{tag}   下载", f"{tag}   download"))
+            usable.append(tag)
+    options.append(tr("输入其他 Ollama 标签", "Other Ollama tag"))
+    index = pick(
+        tr("选择 Hermes 模型", "Hermes model"),
+        tr(
+            f"{gpu} · 需要工具调用和至少 {CONTEXT} 上下文",
+            f"{gpu} · tool calling and {CONTEXT}+ context required",
+        ),
+        options,
+    )
+    return usable[index] if index < len(usable) else input("Ollama > ").strip()
+
+
+def prepare_model(tag, installed, recommended):
+    tag = validate_tag(tag)
+    if tag not in installed:
+        info(tr(f"下载 {tag}，保留已有模型", f"Downloading {tag}, keeping existing models"))
+        subprocess.run(["ollama", "pull", tag], check=True)
+        installed = installed_models()
+    if tag not in installed:
+        raise SetupError(tr(f"Ollama 未找到 {tag}", f"Ollama did not find {tag}"))
+    meta = api("/api/show", {"model": tag})
+    reason = incompatibility(meta)
+    if reason:
+        raise SetupError(
+            tr(
+                f"{tag} 无法用于 Hermes（{reason}）。请试 --model {recommended}",
+                f"{tag} cannot run Hermes ({reason}). Try --model {recommended}",
+            )
+        )
+    # FROM 复用已有权重。只给专用别名设置 num_ctx，不重启或全局修改 Ollama。
+    digest = installed[tag].removeprefix("sha256:")[:12]
+    alias = f"colab-hermes-{tag.rsplit('/', 1)[-1].replace(':', '-')}-64k:{digest}"
+    if alias not in installed:
+        result = api(
+            "/api/create",
+            {"model": alias, "from": tag, "parameters": {"num_ctx": CONTEXT}, "stream": False},
+            timeout=300,
+        )
+        if result.get("status") != "success":
+            raise SetupError(tr("创建模型别名失败", "Could not create the model alias"))
+    return alias
+
+
+def probe_model(alias):
+    # 只检查 /v1 返回的结构，不执行模型提交的任何函数或命令。
+    result = api(
+        "/v1/chat/completions",
+        {
+            "model": alias,
+            "stream": False,
+            "temperature": 0,
+            "max_tokens": 512,
+            "reasoning_effort": "none",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": "Call the colab_check tool once with value 7. Do not output text. /no_think",
+                }
+            ],
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "colab_check",
+                        "description": "Test tool calling without side effects.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"value": {"type": "integer"}},
+                            "required": ["value"],
+                        },
+                    },
+                }
+            ],
+        },
+        timeout=300,
+    )
+    choices = result.get("choices", [])
+    message = choices[0].get("message", {}) if choices else {}
+    calls = message.get("tool_calls") or []
+    function = calls[0].get("function", {}) if calls else {}
+    arguments = function.get("arguments", {})
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments)
+        except ValueError:
+            arguments = {}
+    if function.get("name") != "colab_check" or arguments != {"value": 7}:
+        raise SetupError(
+            tr(
+                "模型未正确返回工具调用。请重试或换一个模型。",
+                "Invalid tool call. Retry or select another model.",
+            )
+        )
+    running = next((m for m in api("/api/ps")["models"] if m["name"] == alias), {})
+    context = running.get("context_length")
+    if not context or int(context) < CONTEXT:
+        raise SetupError(
+            tr(
+                f"Ollama 实际上下文为 {context or '未知'}，需要 {CONTEXT}。请检查 ollama ps。",
+                f"Ollama context is {context or 'unknown'}, expected {CONTEXT}. Check ollama ps.",
+            )
+        )
+    if running.get("size_vram", 0) < running.get("size", 0):
+        info(
+            tr(
+                "部分权重在 CPU 上。较小的模型可能更快。",
+                "Partial CPU offload. A smaller model may be faster.",
+            )
+        )
+
+
+def install_hermes():
+    if not shutil.which("hermes"):
+        with tempfile.TemporaryDirectory() as tmp:
+            script = os.path.join(tmp, "install.sh")
+            subprocess.run(
+                ["curl", "-fsSL", "--retry", "3", "--connect-timeout", "15", "-o", script, INSTALLER],
+                check=True,
+            )
+            subprocess.run(
+                ["bash", script, "--non-interactive", "--skip-browser", "--skip-computer-use"],
+                check=True,
+                stdin=subprocess.DEVNULL,
+            )
+    if not shutil.which("hermes"):
+        raise SetupError(tr("找不到 hermes，请检查 ~/.local/bin", "Missing hermes. Check ~/.local/bin"))
+    subprocess.run(["hermes", "--version"], check=True, timeout=60)
+
+
+def select_profile(requested, interactive):
+    profiles = {"default": ROOT}
+    markers = ("config.yaml", ".env", "profile.yaml", "SOUL.md", "auth.json", "state.db")
+    for folder in sorted((ROOT / "profiles").glob("*")):
+        if (
+            folder.name != "default"
+            and PROFILE.fullmatch(folder.name)
+            and not folder.is_symlink()
+            and any((folder / name).is_file() for name in markers)
+        ):
+            profiles[folder.name] = folder
+    name = requested or read_text(ROOT / "active_profile").strip() or "default"
+    if interactive and not requested and len(profiles) > 1:
+        names = sorted(profiles, key=lambda item: item != name)
+        index = pick(
+            tr("选择智能体", "Choose an agent"),
+            tr("保留所选智能体的记忆和技能", "Keep its existing memory and skills"),
+            names,
+        )
+        name = names[index]
+    if name not in profiles:
+        raise SetupError(
+            tr("找不到指定的智能体，请运行 hermes profile list", "Unknown agent. Run hermes profile list")
+        )
+    return name, profiles[name]
+
+
+def telegram_settings(home, legacy):
+    saved = env_values(home / ".env")
+
+    def get(key, hermes_key):
+        return os.getenv(key) or legacy.get(key) or saved.get(hermes_key) or ""
+
+    token = get("TG_BOT_TOKEN", "TELEGRAM_BOT_TOKEN")
+    ids = get("TG_ALLOWED_IDS", "TELEGRAM_ALLOWED_USERS")
+    if sys.stdin.isatty():
+        if not token:
+            token = getpass.getpass("TG_BOT_TOKEN > ").strip()
+        if not ids:
+            ids = input(
+                tr(
+                    "你的 Telegram 数字用户 ID，多个用逗号分隔 > ",
+                    "Your numeric Telegram user IDs, comma-separated > ",
+                )
+            ).strip()
+    if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", token):
+        raise SetupError(tr("请在 GPU 上设置有效的 TG_BOT_TOKEN", "Set a valid TG_BOT_TOKEN on the VM"))
+    ids = ",".join(piece.strip() for piece in ids.split(","))
+    if not re.fullmatch(r"[1-9][0-9]*(,[1-9][0-9]*)*", ids):
+        raise SetupError(
+            tr(
+                "TG_ALLOWED_IDS 需要数字用户 ID。不会开启公共访问。",
+                "TG_ALLOWED_IDS must contain numeric user IDs. Public access is disabled.",
+            )
+        )
+    # 全局名单与 Telegram 名单取并集。避免旧配置放行额外用户。
+    global_ids = saved.get("GATEWAY_ALLOWED_USERS") or os.getenv("GATEWAY_ALLOWED_USERS", "")
+    if any(uid.strip() and uid.strip() not in ids.split(",") for uid in global_ids.split(",")):
+        raise SetupError(
+            tr(
+                "请先检查 GATEWAY_ALLOWED_USERS，其中有 Telegram 名单外的用户。",
+                "Review GATEWAY_ALLOWED_USERS. It would authorize extra Telegram users.",
+            )
+        )
+    old_pid = read_text(Path("/var/run/colab-bot.pid")).strip()
+    if old_pid.isdigit() and Path(f"/proc/{old_pid}").exists() and legacy.get("TG_BOT_TOKEN") == token:
+        raise SetupError(
+            tr(
+                "请先停止使用同一个 token 的普通聊天机器人。",
+                "Stop the chat bot using this Telegram token first.",
+            )
+        )
+    return {
+        "TELEGRAM_BOT_TOKEN": token,
+        "TELEGRAM_ALLOWED_USERS": ids,
+        "TELEGRAM_GROUP_ALLOWED_USERS": ids,
+        "TELEGRAM_GROUP_ALLOWED_CHATS": "",
+        "TELEGRAM_GUEST_MODE": "false",
+    }
+
+
+def load_yaml():
+    try:
+        import yaml
+    except ImportError:
+        # Colab 通常自带 PyYAML。精简镜像中单独安装，不动用户的 Python 环境。
+        target = Path.home() / ".cache" / "colab-agent" / "python"
+        if not (target / "yaml" / "__init__.py").is_file():
+            subprocess.run(
+                [sys.executable, "-m", "pip", "install", "-q", "--target", str(target), "PyYAML>=6,<7"],
+                check=True,
+            )
+        sys.path.insert(0, str(target))
+        import yaml
+    return yaml
+
+
+def configure(home, alias, telegram, base=None):
+    yaml = load_yaml()
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = home / "config.yaml"
+    raw = read_text(path)
+    try:
+        config = yaml.safe_load(raw) if raw.strip() else {}
+    except yaml.YAMLError as exc:
+        raise SetupError(
+            tr(f"无法解析 {path}，已保留原文件", f"Invalid YAML in {path}, file preserved")
+        ) from exc
+    if config is None:
+        config = {}
+    if not isinstance(config, dict):
+        raise SetupError(tr(f"请检查配置格式 {path}", f"Check the format of {path}"))
+    for key in ("terminal", "gateway"):
+        # 官方模板的 gateway 下只有注释，YAML 解析后是 null。
+        if config.get(key) is None:
+            config[key] = {}
+        elif not isinstance(config[key], dict):
+            raise SetupError(tr(f"请检查 {path} 的 {key} 格式", f"Check {key} in {path}"))
+    model = config.get("model")
+    if not isinstance(model, dict):
+        model = config["model"] = {}
+    model.update(
+        default=alias,
+        provider="custom",
+        base_url=URL + "/v1",
+        api_key="ollama",
+        api_mode="chat_completions",
+        context_length=CONTEXT,
+        ollama_num_ctx=CONTEXT,
+    )
+    terminal = config["terminal"]
+    if terminal.setdefault("backend", "local") == "local":
+        terminal["cwd"] = str(WORKSPACE)
+    config["gateway"]["allow_all_users"] = False
+    if telegram:
+        config["gateway"]["unauthorized_dm_behavior"] = "ignore"
+    # 只备份首次接管前的配置，重复安装不覆盖原始副本。
+    backup = home / "config.yaml.pre-colab"
+    if raw and not backup.exists():
+        write_private(backup, raw)
+    env = {"TELEGRAM_ALLOW_ALL_USERS": "false", "GATEWAY_ALLOW_ALL_USERS": "false"}
+    if base:
+        env["COLAB_BASE_MODEL"] = validate_tag(base)
+    if telegram:
+        env.update(telegram)
+    patch_env(home / ".env", env)
+    write_private(path, yaml.safe_dump(config, allow_unicode=True, sort_keys=False))
+
+
+def start_gateway(profile):
+    log = ROOT / "logs" / "colab-gateway.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    state_path = ROOT / "gateway_state.json"
+    key = "telegram" if profile == "default" else f"{profile}:telegram"
+    command = ["hermes", "-p", "default", "gateway", "run"]
+    # 仅替换本脚本上次启动的网关。其他网关交给 Hermes 自己判断冲突。
+    pid_path = ROOT / "colab-gateway.pid"
+    previous = read_text(pid_path).strip() or read_text(Path("/var/run/hermes-gateway.pid")).strip()
+    if previous.isdigit() and Path(f"/proc/{previous}").exists():
+        state = json.loads(read_text(state_path) or "{}")
+        if state.get("pid") == int(previous):
+            command.append("--replace")
+    with log.open("ab") as handle:
+        log.chmod(0o600)
+        process = subprocess.Popen(
+            command,
+            cwd=WORKSPACE,
+            stdin=subprocess.DEVNULL,
+            stdout=handle,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    try:
+        for _ in range(90):
+            if process.poll() is not None:
+                break
+            try:
+                state = json.loads(read_text(state_path) or "{}")
+            except json.JSONDecodeError:
+                state = {}
+            if state.get("pid") == process.pid:
+                platforms = state.get("platforms", {})
+                entry = platforms.get(key) or platforms.get(f"{profile}:telegram", {})
+                if state.get("gateway_state") == "running" and entry.get("state") == "connected":
+                    write_private(pid_path, f"{process.pid}\n")
+                    info(tr(f"Telegram 已连接，日志 {log}", f"Telegram connected, log {log}"))
+                    return
+                if state.get("gateway_state") == "startup_failed":
+                    break
+            time.sleep(1)
+        raise SetupError(
+            tr(
+                f"未确认 Telegram 已连接。请检查 token 和日志 {log}",
+                f"Telegram connection not confirmed. Check the token and {log}",
+            )
+        )
+    except BaseException:
+        if process.poll() is None:
+            process.terminate()
+        raise
+
+
+def main():
+    global LANG
+    parser = argparse.ArgumentParser(prog="bash hermes.sh", description="Colab · Hermes Agent + Ollama")
+    parser.add_argument("--lang", choices=["zh", "en"], default="zh")
+    parser.add_argument("--model", help="Ollama 模型标签 / model tag")
+    parser.add_argument("--profile", help="已有的 Hermes 智能体 / existing agent")
+    parser.add_argument("--choose", action="store_true", help="交互选择 / use menus")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--telegram", "--daemon", action="store_true", help="启动 Telegram / start gateway")
+    mode.add_argument("--no-launch", action="store_true", help="配置后退出 / configure only")
+    args = parser.parse_args()
+    LANG = args.lang
+    if not WORKSPACE.is_dir() or sys.platform != "linux":
+        raise SetupError(
+            tr(
+                "请在 Colab 上运行，外部电脑使用 setup.sh --hermes",
+                "Run on Colab, or use setup.sh --hermes on your computer",
+            )
+        )
+    if args.model:
+        validate_tag(args.model)
+    if args.choose and not sys.stdin.isatty():
+        parser.error("--choose requires a terminal")
+
+    profile, home = select_profile(args.profile, args.choose)
+    legacy = env_values(BOT_ENV)
+    telegram = telegram_settings(home, legacy) if args.telegram else {}
+    name, memory = gpu_info()
+    recommended = recommended_model(memory)
+    gpu = f"{name} · {memory} MiB" if memory else name
+    print(f"\nHermes Agent  /  {profile}  /  {gpu}")
+    info(tr("[1/4] 检查 Ollama 和模型", "[1/4] Checking Ollama and models"))
+    installed = ensure_ollama()
+    preferred = [
+        env_values(home / ".env").get("COLAB_BASE_MODEL"),
+        os.getenv("HERMES_MODEL"),
+        legacy.get("HERMES_MODEL"),
+        legacy.get("OLLAMA_MODEL"),
+        env_values(Path("/tmp/google-colab-result.env")).get("BASE_MODEL"),
+    ]
+    tag = args.model or select_model(installed, preferred, recommended, args.choose, gpu)
+    info(
+        tr(
+            f"[2/4] 检查 {tag} 的工具调用和 {CONTEXT} 上下文",
+            f"[2/4] Testing tool calls and {CONTEXT} context with {tag}",
+        )
+    )
+    alias = prepare_model(tag, installed, recommended)
+    probe_model(alias)
+    info(tr("[3/4] 安装或复用 Hermes Agent", "[3/4] Installing or reusing Hermes Agent"))
+    install_hermes()
+    info(tr("[4/4] 配置本机模型和工作目录", "[4/4] Configuring the local model and workspace"))
+    configure(home, alias, telegram, tag)
+    # 让每个 profile 只读取自己的凭据，避免把命名智能体的 token 传给默认智能体。
+    os.environ.update(TELEGRAM_ALLOW_ALL_USERS="false", GATEWAY_ALLOW_ALL_USERS="false")
+    for key in telegram:
+        os.environ.pop(key, None)
+    command = ["hermes", "-p", profile, "--cli"]
+    print(f"\n  ✓ {profile}  ·  {tag}  ·  {CONTEXT}  ·  {WORKSPACE}")
+    info(tr("在 GPU 上再次进入", "Reopen on the GPU") + "   " + " ".join(command))
+    if args.telegram:
+        start_gateway(profile)
+    elif not args.no_launch and sys.stdin.isatty() and sys.stdout.isatty():
+        os.chdir(WORKSPACE)
+        os.execvp("hermes", command)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (SetupError, OSError, subprocess.SubprocessError, ValueError) as error:
+        sys.exit(f"  ✗ {error}")
+    except (KeyboardInterrupt, EOFError):
+        sys.exit(130)

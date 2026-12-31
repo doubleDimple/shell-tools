@@ -81,9 +81,9 @@ bash <(curl -fsSL https://raw.githubusercontent.com/doubleDimple/shell-tools/mas
 
 目录：[`ssh-setup/`](./ssh-setup/)
 
-## google-colab · 一键开 Colab GPU 并改本地项目
+## google-colab · Colab GPU、开源模型和 Hermes Agent
 
-选择显卡和开源模型，在 Colab 上装好 Ollama。同一个 `google-colab/setup.sh` 会判断当前是在 GPU 上还是在外面的电脑上，然后打开配置界面：方向键选择这台 GPU 上的模型，安装 Hermes。智能体跑在这台 GPU 上，用这里安装的模型。没有 `colab` 命令会自动安装，没登录会走 Colab 自己的授权。登录后运行 `chat` 自己对话；退出 SSH 后，在本机项目目录运行 `colab-code` 改代码。Telegram 只填机器人 token。企业微信走 `bot.sh`。个人微信不接入。
+用 `google-colab/setup.sh` 开机、管理会话和安装 Ollama 模型。运行 `chat` 对话，用 `colab-code` 编辑本机项目，或在 GPU 上启动 Hermes Agent，让它操作文件、运行命令、使用技能。终端使用无需 Telegram 凭据。可选的 Telegram 网关需要机器人 token 和允许访问的用户 ID。
 
 这台机器只给自己用。它没有公网地址，不要把聊天页面公开到互联网，也不要交给别人调用。会话大约 24 小时回收，磁盘清空，空闲也按小时扣计算单元。
 
@@ -91,6 +91,8 @@ bash <(curl -fsSL https://raw.githubusercontent.com/doubleDimple/shell-tools/mas
 
 ```bash
 bash google-colab/setup.sh
+bash google-colab/setup.sh --hermes                 # 使用已开的 GPU
+bash google-colab/setup.sh --gpu A100 --hermes      # 开机或复用会话
 ```
 
 目录：[`google-colab/`](./google-colab/)

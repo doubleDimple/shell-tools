@@ -9,36 +9,6 @@ export DEBIAN_FRONTEND=noninteractive
 # colab exec 不是终端，stdout 会攒着不刷。阶段提示走 stderr，马上能看见。
 info() { printf '\n[init] %s\n' "$*" >&2; }
 
-# 进度画在同一行。colab exec 要看到换行才会把内容送出来，所以用上移一行再重画。
-PROGRESS_DRAWN=0
-progress_line() {
-    if [[ "$PROGRESS_DRAWN" == 0 ]]; then
-        printf '  %s\033[K\n' "$1" >&2
-        PROGRESS_DRAWN=1
-    else
-        printf '\033[1A\r  %s\033[K\n' "$1" >&2
-    fi
-}
-progress_reset() {
-    PROGRESS_DRAWN=0
-}
-repeat_char() {
-    local char="$1" count="$2" i out=""
-    for ((i=0; i<count; i++)); do
-        out+="$char"
-    done
-    printf '%s' "$out"
-}
-progress_bar() {
-    local pct="$1" label="$2" filled bar empty
-    if (( pct < 0 )); then pct=0; fi
-    if (( pct > 100 )); then pct=100; fi
-    filled=$(( pct / 5 ))
-    bar=$(repeat_char '#' "$filled")
-    empty=$(repeat_char '-' "$((20 - filled))")
-    progress_line "[${bar}${empty}]  ${pct}%  ${label}"
-}
-
 # tag|最低显存GB|中文说明|English。和 init.sh 的菜单保持一致。
 CATALOG=(
     "qwen3:14b|16|Qwen3 14B Q4，中文和代码|Qwen3 14B Q4, Chinese and code"
@@ -57,16 +27,19 @@ CATALOG=(
     "mistral:7b|16|Mistral 7B|Mistral 7B"
     "gemma4:26b|24|Gemma 4 26B MoE|Gemma 4 26B MoE"
     "gpt-oss:20b|24|gpt-oss 20B，需要 FP4，这几张卡大多跑不好|gpt-oss 20B, needs FP4 and is a poor fit on these GPUs"
+    "qwen3.5:35b|40|Qwen3.5 35B MoE，适合 Hermes 工具调用|Qwen3.5 35B MoE, for Hermes tool calls"
     "qwen3:32b|40|Qwen3 32B Q4，约 20GB|Qwen3 32B Q4, about 20GB"
     "llama3.1:70b|80|Llama 3.1 70B Q4|Llama 3.1 70B Q4"
 )
 
+OLLAMA_ONLY=0
 MODEL_ARG=""
 INSTALL_ALL=0
 LANG_ARG=""
 CTX_ARG=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --ollama-only) OLLAMA_ONLY=1; shift ;;
         --model) MODEL_ARG="$2"; shift 2 ;;
         --all) INSTALL_ALL=1; shift ;;
         --ctx) CTX_ARG="$2"; shift 2 ;;
@@ -85,6 +58,7 @@ while [[ $# -gt 0 ]]; do
 Run this on the VM you are already logged into. It reads the real GPU, then asks which models to install. Press Enter for the default.
 --model 标签   跳过菜单，多个用逗号分隔
 --all          安装这张卡放得下的全部模型
+--ollama-only  只准备本机 Ollama，供 Hermes 复用
 --lang zh|en
 EOF
             exit 0
@@ -93,7 +67,7 @@ EOF
     esac
 done
 
-if [[ -f /tmp/google-colab.env ]]; then
+if [[ "$OLLAMA_ONLY" == 0 && -f /tmp/google-colab.env ]]; then
     # shellcheck disable=SC1091
     source /tmp/google-colab.env
 fi
@@ -333,7 +307,10 @@ if [[ -z "$UI_LANG" && -t 0 ]]; then
 fi
 UI_LANG=${UI_LANG:-zh}
 
-if [[ -t 0 && -z "$MODEL_ARG" && "$INSTALL_ALL" != 1 ]]; then
+if [[ "$OLLAMA_ONLY" == 1 ]]; then
+    detect_gpu
+    apply_default_context
+elif [[ -t 0 && -z "$MODEL_ARG" && "$INSTALL_ALL" != 1 ]]; then
     detect_gpu
     choose_models
     CTX=""
@@ -354,38 +331,47 @@ elif [[ -z "$MODELS" ]]; then
 else
     apply_default_context
 fi
-info "将安装: ${MODELS}，上下文 ${CTX}"
+if [[ "$OLLAMA_ONLY" != 1 ]]; then
+    for tag in $MODELS; do
+        if [[ ! "$tag" =~ ^[A-Za-z0-9][A-Za-z0-9_.:/-]*$ ]]; then
+            echo "模型标签不合法 / Invalid model tag: $tag" >&2
+            exit 2
+        fi
+    done
+    info "将安装: ${MODELS}，上下文 ${CTX}"
+fi
 
 if [[ "$(id -u)" -ne 0 ]]; then
     echo "需要 root，当前是 $(id -un)" >&2
     exit 1
 fi
 
-info "安装基础软件包"
-apt-get update -y -o APT::Get::Show-Progress=false
-apt-get install -y -o APT::Get::Show-Progress=false \
-    ca-certificates curl wget git vim nano htop tree unzip zip \
-    net-tools dnsutils build-essential gnupg lsb-release pciutils zstd
+install_shell_tools() {
+    info "安装基础软件包"
+    apt-get update -y -o APT::Get::Show-Progress=false
+    apt-get install -y -o APT::Get::Show-Progress=false \
+        ca-certificates curl wget git vim nano htop tree unzip zip \
+        net-tools dnsutils build-essential gnupg lsb-release pciutils zstd
 
-if [[ "$UI_LANG" == "zh" ]]; then
-    export TZ=Asia/Shanghai
-    info "时区 Asia/Shanghai"
-    ln -sfn /usr/share/zoneinfo/Asia/Shanghai /etc/localtime
-    printf 'Asia/Shanghai\n' >/etc/timezone
-    date
-fi
-
-bashrc=/root/.bashrc
-touch "$bashrc"
-if ! grep -q '^force_color_prompt=yes' "$bashrc"; then
-    if grep -q '^#force_color_prompt=yes' "$bashrc"; then
-        sed -i 's/^#force_color_prompt=yes/force_color_prompt=yes/' "$bashrc"
-    else
-        printf '\nforce_color_prompt=yes\n' >>"$bashrc"
+    if [[ "$UI_LANG" == "zh" ]]; then
+        export TZ=Asia/Shanghai
+        info "时区 Asia/Shanghai"
+        ln -sfn /usr/share/zoneinfo/Asia/Shanghai /etc/localtime
+        printf 'Asia/Shanghai\n' >/etc/timezone
+        date
     fi
-fi
-if ! grep -q '自定义彩色配置 (由 google-colab 添加)' "$bashrc"; then
-    cat >>"$bashrc" <<'BASHRC_EOF'
+
+    bashrc=/root/.bashrc
+    touch "$bashrc"
+    if ! grep -q '^force_color_prompt=yes' "$bashrc"; then
+        if grep -q '^#force_color_prompt=yes' "$bashrc"; then
+            sed -i 's/^#force_color_prompt=yes/force_color_prompt=yes/' "$bashrc"
+        else
+            printf '\nforce_color_prompt=yes\n' >>"$bashrc"
+        fi
+    fi
+    if ! grep -q '自定义彩色配置 (由 google-colab 添加)' "$bashrc"; then
+        cat >>"$bashrc" <<'BASHRC_EOF'
 
 # === 自定义彩色配置 (由 google-colab 添加) ===
 export PS1='\[\033[01;32m\]\u@\h\[\033[00m\]:\[\033[01;34m\]\w\[\033[00m\]\$ '
@@ -404,37 +390,33 @@ alias free='free -h'
 alias top='htop'
 
 BASHRC_EOF
-    if [[ "$UI_LANG" == "zh" ]]; then
-        printf 'export TZ=Asia/Shanghai\n' >>"$bashrc"
+        if [[ "$UI_LANG" == "zh" ]]; then
+            printf 'export TZ=Asia/Shanghai\n' >>"$bashrc"
+        fi
     fi
+}
+
+if [[ "$OLLAMA_ONLY" == 1 ]]; then
+    # Hermes 走最小安装，不改时区、shell 配置或 chat，不安装测速等工具。
+    if ! command -v git >/dev/null || ! command -v curl >/dev/null || ! command -v zstd >/dev/null; then
+        apt-get update -qq
+        apt-get install -y -qq --no-install-recommends ca-certificates curl git zstd
+    fi
+else
+    install_shell_tools
 fi
 
 download_file() {
-    local url="$1" dest="$2" label="$3" pid start elapsed pct
+    local url="$1" dest="$2" label="$3"
     info "$label"
-    progress_reset
-    curl -fL --retry 3 -sS -o "$dest" "$url" &
-    pid=$!
-    start=$(date +%s)
-    elapsed=0
-    while kill -0 "$pid" 2>/dev/null; do
-        elapsed=$(( $(date +%s) - start ))
-        pct=$(( elapsed * 90 / 30 ))
-        if (( pct > 90 )); then
-            pct=90
-        fi
-        progress_bar "$pct" "${elapsed}s  ${label}"
-        sleep 1
-    done
-    if ! wait "$pid"; then
-        echo "下载失败: $url" >&2
-        exit 1
+    if [[ -t 2 ]]; then
+        curl --progress-bar -fL --retry 3 -o "$dest" "$url"
+    else
+        curl -fsSL --retry 3 -o "$dest" "$url"
     fi
-    progress_bar 100 "${elapsed}s  下载完成"
-    progress_reset
 }
 
-if ! command -v speedtest >/dev/null 2>&1; then
+if [[ "$OLLAMA_ONLY" != 1 ]] && ! command -v speedtest >/dev/null 2>&1; then
     tmp=$(mktemp -d)
     download_file \
         "https://install.speedtest.net/app/cli/ookla-speedtest-1.2.0-linux-x86_64.tgz" \
@@ -444,7 +426,7 @@ if ! command -v speedtest >/dev/null 2>&1; then
     install -m 755 "$tmp/speedtest" /usr/local/bin/speedtest
     rm -rf "$tmp"
 fi
-speedtest --version
+if [[ "$OLLAMA_ONLY" != 1 ]]; then speedtest --version; fi
 
 if ! command -v ollama >/dev/null 2>&1; then
     tmp=$(mktemp -d)
@@ -458,43 +440,48 @@ fi
 ollama --version
 
 info "启动 Ollama（只监听 127.0.0.1:11434，上下文 ${CTX}）"
-if pgrep -x ollama >/dev/null 2>&1; then
-    pkill -x ollama >/dev/null 2>&1 || true
-    sleep 1
+if curl -sf --max-time 2 http://127.0.0.1:11434/api/version >/dev/null; then
+    if [[ "$OLLAMA_ONLY" == 1 ]]; then exit 0; fi
+    # 仅重启本脚本管理的服务以应用新的上下文。不要杀掉无关的客户端或导入进程。
+    pid=$(cat /var/run/ollama.pid 2>/dev/null || true)
+    if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && grep -Eq '(^|/)ollama serve( |$)' < <(ps -p "$pid" -o args=); then
+        kill "$pid"
+        for _ in $(seq 1 15); do
+            if ! kill -0 "$pid" 2>/dev/null; then break; fi
+            sleep 1
+        done
+    else
+        info "复用现有的 Ollama 服务，保留当前上下文"
+    fi
 fi
-mkdir -p /var/log
-nohup env \
-    OLLAMA_HOST=127.0.0.1:11434 \
-    OLLAMA_MAX_LOADED_MODELS=1 \
-    OLLAMA_NUM_PARALLEL=1 \
-    OLLAMA_KEEP_ALIVE=-1 \
-    OLLAMA_CONTEXT_LENGTH="$CTX" \
-    ollama serve >>/var/log/ollama.log 2>&1 &
-echo $! >/var/run/ollama.pid
+if ! curl -sf --max-time 2 http://127.0.0.1:11434/api/version >/dev/null; then
+    mkdir -p /var/log
+    nohup env \
+        OLLAMA_HOST=127.0.0.1:11434 \
+        OLLAMA_MAX_LOADED_MODELS=1 \
+        OLLAMA_NUM_PARALLEL=1 \
+        OLLAMA_KEEP_ALIVE=-1 \
+        OLLAMA_CONTEXT_LENGTH="$CTX" \
+        ollama serve </dev/null >>/var/log/ollama.log 2>&1 &
+    echo $! >/var/run/ollama.pid
+fi
 ready=0
 info "等待 Ollama 就绪"
-progress_reset
 for i in $(seq 1 60); do
     if curl -sf --max-time 2 http://127.0.0.1:11434/api/version >/dev/null; then
         ready=1
         break
     fi
-    pct=$(( i * 90 / 60 ))
-    if (( pct > 90 )); then
-        pct=90
-    fi
-    progress_bar "$pct" "${i}s  正在启动 Ollama"
     sleep 1
 done
-if [[ "$ready" == 1 ]]; then
-    progress_bar 100 "Ollama 已就绪"
-fi
-progress_reset
 if [[ "$ready" != 1 ]]; then
     echo "Ollama 没有启动。日志：" >&2
     tail -n 40 /var/log/ollama.log >&2 || true
     exit 1
 fi
+
+info "Ollama 已就绪"
+if [[ "$OLLAMA_ONLY" == 1 ]]; then exit 0; fi
 
 code_name_for() {
     local tag="$1"
@@ -703,6 +690,7 @@ body = json.dumps({
     "model": model,
     "messages": [{"role": "user", "content": "用 Python 写函数 add(a, b)，只输出代码"}],
     "stream": True,
+    **({"think": False} if model.startswith(("qwen3:", "qwen3.5:")) else {}),
     "options": {"num_predict": 80, "temperature": 0.2},
 }).encode()
 req = urllib.request.Request(
