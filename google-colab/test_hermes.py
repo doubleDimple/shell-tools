@@ -194,6 +194,27 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(agent.recommended_model(23034), "qwen3.5:9b")
         self.assertEqual(agent.select_model({}, [], "small", False, "GPU"), "small")
 
+    def test_drive_restores_named_agent_before_installing_on_new_vm(self):
+        mount = agent.WORKSPACE / "drive"
+        (mount / "MyDrive").mkdir(parents=True)
+        old = self.root / "old"
+        (old / "memories").mkdir(parents=True)
+        (old / "memories/MEMORY.md").write_text("remember me")
+        (old / "config.yaml").write_text("terminal:\n  timeout: 55\nmodel:\n  api_key: secret\n")
+        (old / ".env").write_text("TELEGRAM_BOT_TOKEN=secret\n")
+        with patch.object(Path, "is_mount", return_value=True):
+            agent.hermes_drive.DriveBackup(mount, "coder", old, yaml).save()
+            self.run_agent("--profile", "coder", "--drive")
+            self.run_agent("--profile", "coder", "--drive")
+        home = self.root / "profiles" / "coder"
+        self.assertEqual((home / "memories/MEMORY.md").read_text(), "remember me")
+        self.assertFalse((self.root / "config.yaml").exists())
+        self.assertNotIn("secret", (home / ".env").read_text())
+        config = yaml.safe_load((home / "config.yaml").read_text())
+        self.assertEqual(config["terminal"]["timeout"], 55)
+        self.assertEqual(config["model"]["default"], self.created[0]["model"])
+        self.assertEqual(config["model"]["api_key"], "ollama")
+
     def test_official_empty_gateway_and_invalid_yaml(self):
         config = self.root / "config.yaml"
         config.write_text("gateway:\n  # defaults\nterminal:\n  backend: ssh\n  cwd: /repo\n")

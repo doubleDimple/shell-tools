@@ -7,6 +7,7 @@
 #   bash setup.sh
 #   bash setup.sh --gpu T4 --model qwen3:14b
 #   bash setup.sh --hermes --session a100
+#   bash setup.sh --gpu A100 --hermes --drive
 #   bash setup.sh --gpu A100 --hermes
 #   bash setup.sh --gpu A100 --high-mem --model llama3.1:70b
 set -euo pipefail
@@ -31,7 +32,7 @@ if [[ -z "$DIR" || ! -f "$DIR/lib.sh" ]]; then
     DIR="${HOME}/.config/google-colab/src"
     mkdir -p "$DIR"
     BASE="https://raw.githubusercontent.com/doubleDimple/shell-tools/master/google-colab"
-    for f in lib.sh setup.sh init.sh remote-init.sh code.sh alloc.py bot.sh hermes.sh hermes_colab.py menu.py bot.py README.md; do
+    for f in lib.sh setup.sh init.sh remote-init.sh code.sh alloc.py bot.sh hermes.sh hermes_colab.py hermes_drive.py menu.py bot.py README.md; do
         curl -fsSL --retry 3 -o "$DIR/$f" "$BASE/$f"
     done
     chmod 755 "$DIR/setup.sh" "$DIR/init.sh" "$DIR/code.sh" "$DIR/remote-init.sh" "$DIR/alloc.py" "$DIR/bot.sh" "$DIR/hermes.sh"
@@ -61,6 +62,7 @@ NO_LAUNCH=0
 TELEGRAM=0
 SESSION_ARG=""
 PROFILE=""
+DRIVE=""
 
 localize() {
     if [[ "$UI_LANG" == en ]]; then printf '%s' "$2"; else printf '%s' "$1"; fi
@@ -73,11 +75,15 @@ Colab  /  Ollama + Hermes Agent
   bash setup.sh                                       打开控制台 / Control panel
   bash setup.sh --hermes                              启用智能体 / Start an agent
   bash setup.sh --hermes --session a100               复用会话 / Existing session
+  bash setup.sh --gpu A100 --hermes --drive           开机并恢复记忆 / Open and restore
   bash setup.sh --gpu A100 --hermes --model qwen3.5:35b
   bash setup.sh --gpu T4 --model qwen3:14b,qwen3:8b
 
   --hermes          复用兼容模型，缺少时下载 / Use or install a compatible model
   --profile NAME    选择已有 Hermes 智能体 / Existing Hermes profile
+  --drive           从 Google Drive 恢复并自动备份 / Restore and auto-save to Drive
+  --drive-backup    只备份到 Google Drive / Back up now without launching Hermes
+  --drive-restore   只恢复缺少的文件 / Restore missing files without launching Hermes
   --telegram        改为启动受限 Telegram 网关 / Start a private Telegram gateway
   --no-launch       只安装、验证和配置 / Configure Hermes without opening the CLI
   --session NAME    在已有会话中启用 Hermes / Use an existing VM for Hermes
@@ -103,6 +109,12 @@ while [[ $# -gt 0 ]]; do
         --model) MODEL_ARG="$2"; shift 2 ;;
         --all) INSTALL_ALL=1; shift ;;
         --hermes) HERMES=1; shift ;;
+        --drive|--drive-backup|--drive-restore)
+            if [[ -n "$DRIVE" && "$DRIVE" != "$1" ]]; then
+                err "$(localize '只选一个 Google Drive 操作' 'Choose one Google Drive action')"
+                exit 2
+            fi
+            DRIVE="$1"; HERMES=1; shift ;;
         --session) SESSION_ARG="$2"; HERMES=1; shift 2 ;;
         --profile) PROFILE="$2"; HERMES=1; shift 2 ;;
         --telegram) TELEGRAM=1; HERMES=1; shift ;;
@@ -122,6 +134,11 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ "$HERMES" == 1 ]]; then
+    if [[ "$DRIVE" == --drive-* && ( "$GPU_SET" == 1 || "$TELEGRAM" == 1 || "$NO_LAUNCH" == 1 || -n "$MODEL_ARG" ) ]]; then
+        err "$(localize '单独备份或恢复只需要已有会话和智能体，可指定 --session 和 --profile' \
+                        'Use --session and --profile for a standalone backup or restore on an existing VM')"
+        exit 2
+    fi
     if [[ "$INSTALL_ALL" == 1 || ( -n "$MODEL_ARG" && ! "$MODEL_ARG" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.:/-]*$ ) ]]; then
         err "$(localize '每个智能体使用一个本地模型。请指定单个 --model 标签或省略。' \
                         'Use a single --model tag for Hermes or omit the option.')"
@@ -631,14 +648,27 @@ run_hermes() {
     if [[ -n "$PROFILE" ]]; then args+=(--profile "$PROFILE"); fi
     if [[ "$TELEGRAM" == 1 ]]; then args+=(--telegram); fi
     if [[ "$NO_LAUNCH" == 1 ]]; then args+=(--no-launch); fi
+    if [[ -n "$DRIVE" ]]; then args+=("$DRIVE"); fi
     if on_gpu_vm; then
         exec bash "$DIR/hermes.sh" "${args[@]}"
     fi
 
-    info "$(localize "目标会话 $SESSION · 安装并启用 Hermes" "Session $SESSION · setting up Hermes")"
+    info "$(localize "目标会话 $SESSION · Hermes" "Session $SESSION · Hermes")"
+    if [[ -n "$DRIVE" ]]; then
+        warn "$(localize '挂载后，虚拟机上的程序可以访问你的 Google Drive。只在可信会话中授权。' \
+                         'Programs on this VM can access mounted Google Drive files. Authorize only trusted VMs.')"
+        # 挂载授权需要用户在终端和浏览器中完成。非交互模式仅使用已挂载的网盘。
+        if [[ -t 0 ]] && ! "$COLAB_BIN" ls -s "$SESSION" /content/drive 2>/dev/null | grep -E '^My ?Drive/?$' >/dev/null; then
+            if ! "$COLAB_BIN" drivemount -s "$SESSION"; then
+                err "$(localize '挂载失败，请检查 Colab CLI 版本和 Google 授权后重试' \
+                                'Mount failed. Check the Colab CLI version and authorize Google Drive')"
+                return 1
+            fi
+        fi
+    fi
     package=$(mktemp)
     remote="/tmp/colab-agent-${package##*/}.tar.gz"
-    COPYFILE_DISABLE=1 tar -czf "$package" -C "$DIR" hermes.sh hermes_colab.py menu.py remote-init.sh
+    COPYFILE_DISABLE=1 tar -czf "$package" -C "$DIR" hermes.sh hermes_colab.py hermes_drive.py menu.py remote-init.sh
     if ! "$COLAB_BIN" upload -s "$SESSION" "$package" "$remote"; then
         rm -f "$package"
         err "$(localize '上传失败，未运行安装脚本' 'Upload failed. Installer was not run')"
@@ -667,10 +697,11 @@ run_hermes() {
 
 # 同一份菜单适用于已登录的 GPU 和外部电脑。没有机器时，选择 GPU 后继续同一流程。
 setup_menu() {
-    local where="$1" sel desc count items=()
+    local where="$1" sel desc count drive_index items=()
     while true; do
         HERMES=0
         TELEGRAM=0
+        DRIVE=""
         items=()
         if [[ "$where" == local ]]; then
             desc=$(localize '当前在 Colab 虚拟机内 · 工作目录 /content' 'On the Colab VM · workspace /content')
@@ -691,8 +722,16 @@ setup_menu() {
                     "$(localize '查看会话和用量' 'Sessions and usage')"
                     "$(localize '用 colab-code 编辑当前项目' 'Edit this project with colab-code')")
         fi
-        items+=("$(localize '退出' 'Quit')")
+        drive_index=${#items[@]}
+        items+=("$(localize 'Hermes + Google Drive · 恢复并自动备份' 'Hermes + Google Drive · restore and auto-save')"
+                "$(localize '退出' 'Quit')")
         sel=$(wizard_choose "$(localize '控制台' 'Control panel')" "$desc" "${items[@]}")
+        if [[ "$sel" == "$drive_index" ]]; then
+            DRIVE=--drive
+            sel=0
+        elif (( sel < 0 || sel > drive_index )); then
+            exit 0
+        fi
         case "$sel" in
             0|1)
                 HERMES=1

@@ -50,9 +50,45 @@ Hermes 默认可使用终端、文件和技能等[工具集](https://hermesagent
 - [Hermes 官方 Ollama 指南](https://hermesagent.com/docs/guides/local-ollama-setup) 要求至少 64,000 个上下文 token。部分 [Qwen3 标签](https://ollama.com/library/qwen3/tags) 只有 40K。聊天、写代码仍可继续使用原模型。
 - 自动选择时，如果没有兼容的本地模型，脚本按 `nvidia-smi` 读取的总显存推荐并下载 [Qwen3.5](https://ollama.com/library/qwen3.5/tags)。A100 40GB、80GB 和 H100 默认用 `qwen3.5:35b`，较小的 GPU 用 `qwen3.5:9b`。当前空闲显存不足时，可以指定 `--model qwen3.5:9b`。
 - 脚本为所选模型创建 `colab-hermes-…-64k` 别名，共用权重。原来的 `chat`、`colab-code` 和 Ollama 全局上下文不变。切换模型时 Ollama 可能卸载上一个模型。安装期间会请求一次无副作用的测试工具，检查返回结构和 `/api/ps` 的实际上下文，不执行模型返回的命令。
-- 通过[官方安装脚本](https://hermesagent.com/docs/getting-started/installation)安装 Hermes。已有安装直接复用。首次修改所选智能体的 `config.yaml` 时备份为同目录下的 `config.yaml.pre-colab`。原有自定义终端后端保留。配置和记忆在会话被回收后会丢失。
+- 通过[官方安装脚本](https://hermesagent.com/docs/getting-started/installation)安装 Hermes。已有安装直接复用。首次修改所选智能体的 `config.yaml` 时备份为同目录下的 `config.yaml.pre-colab`。原有自定义终端后端保留。默认只在虚拟机上保存数据。换机时要保留记忆，请启用 `--drive`。
 
 `ollama pull` 显示 `success` 表示模型已下载。创建别名、加载模型和验证工具调用时，脚本每 5 秒显示一次等待时间。若请求超时，在 GPU 终端用 `ollama ps` 和 `tail -n 40 /var/log/ollama.log` 查看状态。同一台机器上重试会复用已下载的权重。
+
+### 用 Google Drive 备份和恢复 Hermes
+
+从电脑终端选择「Hermes + Google Drive」，或在原命令后加 `--drive`。脚本会复用已挂载的网盘。需要挂载时，会调用 [Colab CLI 的 drivemount](https://github.com/googlecolab/google-colab-cli#readme)，按提示在浏览器里授权。**挂载后，虚拟机里的程序和 Hermes 工具都能访问网盘文件。** 只在自己信任的会话上使用。新机器可能需要[重新授权](https://research.google.com/colaboratory/faq.html)。
+
+```bash
+# 已有 a100，立即保存一次。无需加载模型，也不会关机
+bash google-colab/setup.sh --session a100 --drive-backup
+
+# 在已有机器上启动并持续备份
+bash google-colab/setup.sh --session a100 --hermes --drive
+
+# 下次开机或复用同名会话，恢复默认智能体并启动
+bash google-colab/setup.sh --gpu A100 --hermes --drive
+
+# 恢复同名智能体，包括只在网盘有备份的智能体
+bash google-colab/setup.sh --gpu H100 --drive --profile coder
+
+# 仅恢复缺少的文件，不启动 Hermes
+bash google-colab/setup.sh --session a100 --drive-restore --profile coder
+```
+
+**已经在 GPU 的 SSH 里**，可以在电脑的另一个终端运行 `colab drivemount -s a100`。使用 Colab 网页时，也可在同一台机器的笔记本单元运行下面两行。回到 GPU 终端后执行 `bash setup.sh --hermes --drive` 或使用下文的远程入口加 `--drive`，去掉 `--session`。非交互启动和 GPU 端启动都要求事先挂载。
+
+```python
+from google.colab import drive
+drive.mount("/content/drive")
+```
+
+每个智能体独立保存在 **我的云端硬盘 → Colab-Hermes → 智能体名**，默认名为 `default`。正常启动时，先从最新备份补齐缺少的文件，已有同名文件优先。配置好本机模型后保存一次。CLI 运行期间每 60 秒检查一次变化，正常退出时再检查一次。内容没变化就跳过上传。每个智能体保留最近 5 个版本。
+
+- 保存 [长期记忆和人设](https://hermesagent.com/docs/user-guide/which-file-does-what)（`memories/MEMORY.md`、`memories/USER.md`、`SOUL.md`）、[本地技能](https://hermesagent.com/docs/user-guide/features/skills)及其辅助文件，以及记忆、显示、上下文压缩、终端超时等常用偏好。
+- 跳过 `.env`、`auth.json`、常见密钥文件、符号链接、聊天数据库、日志、定时任务、模型权重和 `/content` 下的项目。模型按新机器重新配置。Telegram 等凭据需要重新提供。
+- 备份是普通 ZIP，记忆或技能正文里手写的秘密也会被保存。不要分享备份目录，恢复前请确保来源可信。单份最多 4096 个文件、压缩前 64 MiB。
+- `--telegram --drive` 在网关运行时定时备份，错误日志在 `~/.hermes/logs/colab-drive.log`。`--no-launch --drive` 只恢复和保存一次。直接运行 `hermes --cli` 不会启动定时备份。
+- 同一智能体建议一次只在一台机器上使用。突然回收可能丢掉尚未同步的最新改动。主动关机前退出 Hermes，确认网盘里有最新 ZIP。若最新 ZIP 校验失败，先将它移到其他目录，再运行 `--drive-restore` 从上一份备份补齐缺失文件。
 
 ### 可选的 Telegram 网关
 
@@ -211,7 +247,7 @@ colab-code --tunnel
 
 ```bash
 bash test_setup.sh
-python3 -m unittest -v test_hermes
+python3 -m unittest -v test_hermes test_drive
 ```
 
 ## 常用命令

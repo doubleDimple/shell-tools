@@ -2,10 +2,10 @@
 # 在 Colab 里直接运行。独立下载时补齐同目录的依赖。
 set -euo pipefail
 DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-if [[ ! -f "$DIR/hermes_colab.py" || ! -f "$DIR/menu.py" || ! -f "$DIR/remote-init.sh" ]]; then
+if [[ ! -f "$DIR/hermes_colab.py" || ! -f "$DIR/hermes_drive.py" || ! -f "$DIR/menu.py" || ! -f "$DIR/remote-init.sh" ]]; then
     DIR="$HOME/.config/google-colab/agent"
     mkdir -p "$DIR"
-    for file in hermes_colab.py menu.py remote-init.sh; do
+    for file in hermes_colab.py hermes_drive.py menu.py remote-init.sh; do
         curl -fsSL --retry 3 -o "$DIR/$file" \
             "https://raw.githubusercontent.com/doubleDimple/shell-tools/master/google-colab/$file"
     done

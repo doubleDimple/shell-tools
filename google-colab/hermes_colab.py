@@ -13,9 +13,11 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import zipfile
 from contextlib import contextmanager
 from pathlib import Path
 
+import hermes_drive
 from menu import choose
 
 ROOT = Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes").expanduser()
@@ -27,7 +29,7 @@ URL = "http://127.0.0.1:11434"
 CONTEXT = 64000
 INSTALLER = "https://hermes-agent.nousresearch.com/install.sh"
 TAG = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.:/-]*")
-PROFILE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+BACKUP_INTERVAL = 60
 LANG = "zh"
 
 
@@ -361,13 +363,16 @@ def install_hermes():
     subprocess.run(["hermes", "--version"], check=True, timeout=60)
 
 
-def select_profile(requested, interactive):
+def select_profile(requested, interactive, archived=()):
     profiles = {"default": ROOT}
+    for name in archived:
+        if name != "default" and hermes_drive.PROFILE.fullmatch(name):
+            profiles[name] = ROOT / "profiles" / name
     markers = ("config.yaml", ".env", "profile.yaml", "SOUL.md", "auth.json", "state.db")
     for folder in sorted((ROOT / "profiles").glob("*")):
         if (
             folder.name != "default"
-            and PROFILE.fullmatch(folder.name)
+            and hermes_drive.PROFILE.fullmatch(folder.name)
             and not folder.is_symlink()
             and any((folder / name).is_file() for name in markers)
         ):
@@ -547,7 +552,7 @@ def start_gateway(profile):
                 if state.get("gateway_state") == "running" and entry.get("state") == "connected":
                     write_private(pid_path, f"{process.pid}\n")
                     info(tr(f"Telegram 已连接，日志 {log}", f"Telegram connected, log {log}"))
-                    return
+                    return process
                 if state.get("gateway_state") == "startup_failed":
                     break
             time.sleep(1)
@@ -563,6 +568,60 @@ def start_gateway(profile):
         raise
 
 
+def save_drive(backup):
+    previous = backup.previous
+    with waiting(tr("检查 Google Drive 备份", "Checking Google Drive backup")):
+        path = backup.save()
+    if previous == path:
+        info(tr("内容无变化，沿用已有备份", "No changes. Reusing the existing backup"))
+    else:
+        info(tr(f"已保存到 {path.parent}", f"Saved to {path.parent}"))
+
+
+def periodic_backup(backup):
+    try:
+        backup.save()
+    except (OSError, ValueError, zipfile.BadZipFile) as exc:
+        # 网盘短暂断开时保留当前终端，下一个周期重试。
+        print(tr("自动备份失败", "Auto-save failed"), exc, file=sys.stderr, flush=True)
+
+
+def run_cli_with_drive(command, backup):
+    child = subprocess.Popen(command, cwd=WORKSPACE)
+    while True:
+        try:
+            status = child.wait(timeout=BACKUP_INTERVAL)
+            break
+        except subprocess.TimeoutExpired:
+            periodic_backup(backup)
+        except KeyboardInterrupt:
+            # CLI 和父进程共用前台终端，让 Hermes 自己处理 Ctrl+C。
+            continue
+    save_drive(backup)
+    if status:
+        raise SystemExit(status if status > 0 else 128 - status)
+
+
+def watch_gateway(backup, pid):
+    # 只在 Linux VM 上执行。SSH 退出后继续跟随这个网关，启动脚本的临时目录会被删除。
+    log = ROOT / "logs" / "colab-drive.log"
+    info(tr(f"网关自动备份日志 · {log}", f"Gateway backup log · {log}"))
+    with open(os.devnull, "rb") as null, log.open("ab") as output:
+        log.chmod(0o600)
+        if os.fork():
+            return
+        try:
+            os.setsid()
+            os.dup2(null.fileno(), 0)
+            os.dup2(output.fileno(), 1)
+            os.dup2(output.fileno(), 2)
+            while Path(f"/proc/{pid}").is_dir():
+                time.sleep(BACKUP_INTERVAL)
+                periodic_backup(backup)
+        finally:
+            os._exit(0)
+
+
 def main():
     global LANG
     parser = argparse.ArgumentParser(prog="bash hermes.sh", description="Colab · Hermes Agent + Ollama")
@@ -570,6 +629,24 @@ def main():
     parser.add_argument("--model", help="Ollama 模型标签 / model tag")
     parser.add_argument("--profile", help="已有的 Hermes 智能体 / existing agent")
     parser.add_argument("--choose", action="store_true", help="交互选择 / use menus")
+    drive = parser.add_mutually_exclusive_group()
+    drive.add_argument(
+        "--drive",
+        action="store_const",
+        dest="drive",
+        const="auto",
+        help="恢复并自动备份 / Google Drive auto-save",
+    )
+    drive.add_argument(
+        "--drive-backup", action="store_const", dest="drive", const="backup", help="立即备份 / Back up now"
+    )
+    drive.add_argument(
+        "--drive-restore",
+        action="store_const",
+        dest="drive",
+        const="restore",
+        help="恢复缺少的文件 / Restore missing files",
+    )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--telegram", "--daemon", action="store_true", help="启动 Telegram / start gateway")
     mode.add_argument("--no-launch", action="store_true", help="配置后退出 / configure only")
@@ -587,7 +664,30 @@ def main():
     if args.choose and not sys.stdin.isatty():
         parser.error("--choose requires a terminal")
 
-    profile, home = select_profile(args.profile, args.choose)
+    if args.drive in ("backup", "restore") and (args.model or args.telegram or args.no_launch):
+        parser.error("use --drive-backup or --drive-restore with --profile only")
+
+    mount = WORKSPACE / "drive"
+    archived = hermes_drive.profiles(mount) if args.drive in ("auto", "restore") else ()
+    profile, home = select_profile(args.profile, args.choose, archived)
+    backup = None
+    if args.drive:
+        info(tr(f"Google Drive · 智能体 {profile}", f"Google Drive · profile {profile}"))
+        backup = hermes_drive.DriveBackup(mount, profile, home, load_yaml())
+        if args.drive == "backup":
+            save_drive(backup)
+            return
+        with waiting(tr("检查可恢复的文件", "Checking for files to restore")):
+            restored = backup.restore(explicit=args.drive == "restore")
+        info(
+            tr(
+                f"已恢复 {restored} 个文件，保留本机已有文件",
+                f"Restored {restored} files. Existing files kept",
+            )
+        )
+        if args.drive == "restore":
+            return
+
     legacy = env_values(BOT_ENV)
     telegram = telegram_settings(home, legacy) if args.telegram else {}
     name, memory = gpu_info()
@@ -620,16 +720,29 @@ def main():
     install_hermes()
     info(tr("[4/4] 配置本机模型和工作目录", "[4/4] Configuring the local model and workspace"))
     configure(home, alias, telegram, tag)
+    if backup:
+        save_drive(backup)
     # 让每个 profile 只读取自己的凭据，避免把命名智能体的 token 传给默认智能体。
     os.environ.update(TELEGRAM_ALLOW_ALL_USERS="false", GATEWAY_ALLOW_ALL_USERS="false")
     for key in telegram:
         os.environ.pop(key, None)
     command = ["hermes", "-p", profile, "--cli"]
     print(f"\n  ✓ {profile}  ·  {tag}  ·  {CONTEXT}  ·  {WORKSPACE}")
-    info(tr("在 GPU 上再次进入", "Reopen on the GPU") + "   " + " ".join(command))
+    if backup:
+        info(
+            tr("再次启动并自动备份，请保留参数", "To keep auto-save, launch with")
+            + f"   --drive --profile {profile}"
+        )
+    else:
+        info(tr("在 GPU 上再次进入", "Reopen on the GPU") + "   " + " ".join(command))
     if args.telegram:
-        start_gateway(profile)
+        gateway = start_gateway(profile)
+        if backup:
+            watch_gateway(backup, gateway.pid)
     elif not args.no_launch and sys.stdin.isatty() and sys.stdout.isatty():
+        if backup:
+            info(tr("每 60 秒检查变更，正常退出时再备份一次", "Auto-save every 60s and on normal exit"))
+            return run_cli_with_drive(command, backup)
         os.chdir(WORKSPACE)
         os.execvp("hermes", command)
 
@@ -637,7 +750,7 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (SetupError, OSError, subprocess.SubprocessError, ValueError) as error:
+    except (SetupError, OSError, subprocess.SubprocessError, ValueError, zipfile.BadZipFile) as error:
         sys.exit(f"  ✗ {error}")
     except (KeyboardInterrupt, EOFError):
         sys.exit(130)

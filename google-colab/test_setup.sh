@@ -4,6 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+real_python=$(command -v python3)
 export HOME="$tmp/home" COLAB="$tmp/colab" TMPDIR="$tmp" NO_COLOR=1
 export PATH="$tmp:$PATH"
 mkdir -p "$HOME/.ssh"
@@ -21,6 +22,15 @@ case "$1" in
     version) echo mock ;;
     whoami) echo 'Email: test@example.org' ;;
     sessions) cat "$TMPDIR/sessions" ;;
+    ls)
+        [[ "$2" == -s && "$3" == a100 && "$4" == /content/drive ]] || exit 42
+        [[ "${MOUNTED:-}" == 1 ]] || exit 1
+        echo 'MyDrive/'
+        ;;
+    drivemount)
+        [[ "$2" == -s && "$3" == a100 ]] || exit 40
+        [[ "${FAIL_MOUNT:-}" != 1 ]] || exit 41
+        ;;
     upload)
         [[ "$3" == a100 ]] || exit 32
         [[ "${FAIL_UPLOAD:-}" != 1 ]] || exit 33
@@ -67,16 +77,46 @@ check_status 2 --hermes --gpu L100
 check_status 2 --hermes --model 'bad;echo'
 check_status 2 --gpu A100 --session foo --hermes
 check_status 2 --telegram --no-launch
+check_status 2 --drive --drive-backup
+check_status 2 --drive-restore --gpu A100
+check_status 2 --drive-backup --telegram
+check_status 2 --drive --profile ../bad
 [[ ! -e "$tmp/actions" ]]
 echo '[a100] local | Hardware: A100 | Shape: Standard | Variant: GPU' >"$tmp/sessions"
 check_status 0 --hermes --no-launch --lang en --profile coder --model qwen3.5:35b
 grep -qx -- '--lang en --model qwen3.5:35b --profile coder --no-launch' "$tmp/received"
-for f in menu.py hermes_colab.py remote-init.sh hermes.sh; do
+for f in menu.py hermes_colab.py hermes_drive.py remote-init.sh hermes.sh; do
     grep -qx "$f" "$tmp/files"
 done
 check_status 0 --gpu A100 --hermes
 check_status 0 --hermes --session a100 --telegram
 grep -qx -- '--lang zh --telegram' "$tmp/received"
+check_status 0 --drive --telegram --session a100
+grep -qx -- '--lang zh --telegram --drive' "$tmp/received"
+check_status 0 --drive-restore --profile coder
+grep -qx -- '--lang zh --profile coder --drive-restore' "$tmp/received"
+if grep -qx drivemount "$tmp/actions"; then exit 1; fi
+
+# 只有交互式 Drive 启动才请求授权。挂载失败时不能继续上传、SSH 或开新机器。
+"$real_python" - <<'PY'
+import os, pty, subprocess
+from pathlib import Path
+root = Path(os.environ["TMPDIR"])
+master, slave = pty.openpty()
+for fail, mounted in ((True, False), (False, False), (False, True)):
+    before = len((root / "actions").read_text().splitlines())
+    result = subprocess.run(["bash", "setup.sh", "--drive-backup", "--session", "a100"],
+        stdin=slave, capture_output=True,
+        env={**os.environ, "FAIL_MOUNT": str(int(fail)), "MOUNTED": str(int(mounted))}, timeout=15)
+    actions = (root / "actions").read_text().splitlines()[before:]
+    assert result.returncode == int(fail), (result.stdout, result.stderr)
+    expected = ["ls"] + ([] if mounted else ["drivemount"]) + ([] if fail else ["upload", "ssh"])
+    assert actions[actions.index("ls"):] == expected
+    assert "allocated" not in actions
+assert (root / "received").read_text().strip() == "--lang zh --drive-backup"
+os.close(slave)
+os.close(master)
+PY
 AGENT_STATUS=47 check_status 47 --hermes
 FAIL_SSH=1 check_status 255 --hermes
 grep -q 'HTTP 429' "$tmp/log"
