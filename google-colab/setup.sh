@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# 一个入口。自己判断是在 Colab GPU 上，还是在外面的电脑上，然后给出面板。
-# GPU 上：装模型、装 Hermes、装简单聊天机器人，或进入 chat。
-# 外面的电脑上：开机并装模型、给已有机器装模型或机器人、改本地代码、看余额、终止。
+# 一个入口。自己判断是在 Colab GPU 上，还是在外面的电脑上，然后打开 Hermes 配置界面。
+# 方向键选择，回车确认。快速配置只问模型和 Telegram token。
 # 会话大约 24 小时会被回收，之后重新运行本脚本即可。
 #
 # 用法:
@@ -64,10 +63,10 @@ usage() {
 用法: bash setup.sh [--lang zh|en] [--gpu T4|L4|A100|G4|H100] [--high-mem] [--model 标签] [--all]
 Usage: bash setup.sh [--lang zh|en] [--gpu T4|L4|A100|G4|H100] [--high-mem] [--model tag] [--all]
 
-不带参数时先判断环境，再显示面板。在 GPU 上选装模型或聊天机器人；在外面的电脑上还可以开机。
-With no arguments it detects where it is running, then shows a panel.
---gpu、--model、--all 会跳过面板，按参数直接安装。
---gpu, --model, and --all skip the panel and install from the arguments.
+不带参数时先判断环境，再进入 Hermes 配置界面：方向键选择，回车确认。
+With no arguments it detects where it is running, then opens the Hermes setup screen.
+--gpu、--model、--all 会跳过配置界面，按参数直接安装。
+--gpu, --model, and --all skip the setup screen and install from the arguments.
 --model 可以写多个，用逗号分隔，例如 qwen3:14b,qwen2.5-coder:14b。
 --model accepts several tags separated by commas.
 --all 安装当前这台机器放得下的全部模型。
@@ -972,6 +971,9 @@ install_hermes_local() {
     if [[ "$status" != 0 && "$status" != 2 ]]; then
         return 1
     fi
+    if [[ -n "${WIZARD_MODEL:-}" ]]; then
+        update_env_file /root/colab-bot.env HERMES_MODEL "$WIZARD_MODEL"
+    fi
     if [[ "$UI_LANG" == "en" ]]; then
         info "Installing Hermes. This takes a few minutes."
     else
@@ -1027,7 +1029,9 @@ install_models_remote() {
 
 install_hermes_remote() {
     local tmp status=0
-    choose_running_session || return 0
+    if [[ "${WIZARD_SESSION:-}" != 1 ]]; then
+        choose_running_session || return 0
+    fi
     require_sibling hermes.sh || return 0
     tmp=$(mktemp)
     chmod 600 "$tmp"
@@ -1037,8 +1041,11 @@ install_hermes_remote() {
         rm -f "$tmp"
         return 0
     fi
-    if [[ "$status" == 0 ]]; then
+    if [[ "$status" == 0 || -n "${WIZARD_MODEL:-}" ]]; then
         REMOTE_ENV_CHANGED=1
+    fi
+    if [[ -n "${WIZARD_MODEL:-}" ]]; then
+        update_env_file "$tmp" HERMES_MODEL "$WIZARD_MODEL"
     fi
     push_remote_env "$SESSION" "$tmp" || return 0
     if [[ "$UI_LANG" == "en" ]]; then
@@ -1153,126 +1160,418 @@ stop_from_panel() {
     stop_one_session || true
 }
 
-gpu_home_panel() {
-    local choice
-    if [[ "$UI_LANG" == "en" ]]; then
-        info "This is the Colab GPU."
-    else
-        info "当前在 Colab GPU 上。"
+# 把选项画成 hermes setup 那样的全屏菜单。结果是从 0 开始的序号，q 或 Esc 返回 -1。
+wizard_choose() {
+    local section="$1" description="$2" result selected="" choice n=1 hint
+    shift 2
+    if [[ $# -eq 0 ]]; then
+        printf '%s\n' "-1"
+        return 0
     fi
+    if [[ "$UI_LANG" == "en" ]]; then
+        hint="up/down move    Enter confirm    q back"
+    else
+        hint="↑↓ 移动    回车确认    q 返回"
+    fi
+    result=$(mktemp)
+    python3 - "$result" "$section" "$hint" "$description" "$@" <<'PY' || true
+import curses
+import locale
+import os
+import sys
+
+locale.setlocale(locale.LC_ALL, "")
+result_path, section, hint, description = sys.argv[1:5]
+choices = sys.argv[5:]
+selected = -2
+
+def draw(stdscr):
+    curses.curs_set(0)
+    try:
+        curses.use_default_colors()
+    except curses.error:
+        pass
+    if curses.has_colors():
+        curses.init_pair(1, curses.COLOR_MAGENTA, -1)
+        curses.init_pair(2, curses.COLOR_CYAN, -1)
+        curses.init_pair(3, curses.COLOR_YELLOW, -1)
+    mag = curses.color_pair(1) if curses.has_colors() else 0
+    cyn = (curses.color_pair(2) | curses.A_BOLD) if curses.has_colors() else curses.A_BOLD
+    yel = (curses.color_pair(3) | curses.A_BOLD) if curses.has_colors() else curses.A_BOLD
+    idx = 0
+    while True:
+        stdscr.erase()
+        height, width = stdscr.getmaxyx()
+        y = 1
+
+        def add(text, attr=0, indent=0):
+            nonlocal y
+            if y >= height - 1:
+                return
+            room = max(1, width - indent - 1)
+            try:
+                stdscr.addnstr(y, indent, text, room, attr)
+            except curses.error:
+                pass
+            y += 1
+
+        title = "Hermes Setup"
+        inner = 57
+        pad = max(0, inner - len(title))
+        left = pad // 2
+        right = pad - left
+        add("┌" + "─" * inner + "┐", mag)
+        add("│" + " " * left + title + " " * right + "│", mag)
+        add("└" + "─" * inner + "┘", mag)
+        y += 1
+        add("◆ " + section, cyn)
+        if description:
+            y += 1
+            for line in description.split("\n"):
+                add(line, 0, 2)
+        y += 1
+        for i, choice in enumerate(choices):
+            if i == idx:
+                add("→  " + choice, yel, 2)
+            else:
+                add("   " + choice, 0, 2)
+        y += 1
+        add(hint, curses.A_DIM, 2)
+        stdscr.refresh()
+        key = stdscr.getch()
+        if key in (curses.KEY_UP, ord("k")):
+            idx = (idx - 1) % len(choices)
+        elif key in (curses.KEY_DOWN, ord("j")):
+            idx = (idx + 1) % len(choices)
+        elif key in (10, 13, curses.KEY_ENTER):
+            return idx
+        elif key in (27, ord("q")):
+            return -1
+
+try:
+    saved_out = os.dup(1)
+    tty = os.open("/dev/tty", os.O_RDWR)
+    os.dup2(tty, 0)
+    os.dup2(tty, 1)
+    try:
+        selected = curses.wrapper(draw)
+    finally:
+        os.dup2(saved_out, 1)
+        os.close(saved_out)
+except KeyboardInterrupt:
+    selected = -1
+except Exception:
+    selected = -2
+with open(result_path, "w", encoding="utf-8") as handle:
+    handle.write(str(selected) + "\n")
+PY
+    if [[ -s "$result" ]]; then
+        selected=$(tr -d '[:space:]' <"$result" || true)
+    fi
+    rm -f "$result"
+    if [[ "$selected" == "-1" || "$selected" =~ ^[0-9]+$ ]]; then
+        printf '%s\n' "$selected"
+        return 0
+    fi
+    echo >&2
+    if [[ "$UI_LANG" == "en" ]]; then
+        echo "◆ ${section}" >&2
+    else
+        echo "◆ ${section}" >&2
+    fi
+    if [[ -n "$description" ]]; then
+        printf '%s\n' "$description" >&2
+    fi
+    for choice in "$@"; do
+        echo "  ${n}) ${choice}" >&2
+        n=$((n + 1))
+    done
+    if [[ "$UI_LANG" == "en" ]]; then
+        echo "  0) Back" >&2
+        choice=$(ask "Choose")
+    else
+        echo "  0) 返回" >&2
+        choice=$(ask "选择")
+    fi
+    if [[ "$choice" == "0" || "$choice" == "q" || "$choice" == "Q" ]]; then
+        printf '%s\n' "-1"
+        return 0
+    fi
+    if [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= $# )); then
+        printf '%s\n' "$((choice - 1))"
+        return 0
+    fi
+    if [[ "$UI_LANG" == "en" ]]; then
+        err "No such option: ${choice}"
+    else
+        err "没有这个选项: ${choice}"
+    fi
+    printf '%s\n' "-1"
+}
+
+wizard_pause() {
+    local hold
+    if [[ "$UI_LANG" == "en" ]]; then
+        read -r -p "Press Enter to return to setup. " hold
+    else
+        read -r -p "按回车返回配置界面。 " hold
+    fi
+}
+
+collect_model_names() {
+    local raw="$1" name
+    MODEL_NAMES=()
+    while IFS= read -r name; do
+        [[ -n "$name" && "$name" != *-code && "$name" == *:* ]] || continue
+        MODEL_NAMES+=("$name")
+    done <<<"$(printf '%s\n' "$raw" | awk 'NR>1 { print $1 }')"
+}
+
+promote_named_model() {
+    local want="$1" name found=""
+    local next=()
+    [[ ${#MODEL_NAMES[@]} -gt 0 ]] || return 0
+    for name in "${MODEL_NAMES[@]}"; do
+        if [[ -z "$found" && "$name" == "$want" ]]; then
+            found="$name"
+        else
+            next+=("$name")
+        fi
+    done
+    if [[ -z "$found" ]]; then
+        return 0
+    fi
+    if [[ ${#next[@]} -eq 0 ]]; then
+        MODEL_NAMES=("$found")
+    else
+        MODEL_NAMES=("$found" "${next[@]}")
+    fi
+}
+
+load_local_models() {
+    local raw=""
+    MODEL_NAMES=()
+    if ! curl -sf --max-time 2 http://127.0.0.1:11434/api/version >/dev/null; then
+        return 1
+    fi
+    raw=$(ollama list 2>/dev/null || true)
+    collect_model_names "$raw"
+    promote_named_model "qwen3:14b"
+    [[ ${#MODEL_NAMES[@]} -gt 0 ]]
+}
+
+load_remote_models() {
+    local raw=""
+    MODEL_NAMES=()
+    raw=$(printf '%s\n' '!ollama list' | "$COLAB_BIN" exec -s "$SESSION" --timeout 60 2>/dev/null || true)
+    collect_model_names "$raw"
+    promote_named_model "qwen3:14b"
+    [[ ${#MODEL_NAMES[@]} -gt 0 ]]
+}
+
+model_is_listed() {
+    local want="$1" name
+    [[ ${#MODEL_NAMES[@]} -gt 0 ]] || return 1
+    for name in "${MODEL_NAMES[@]}"; do
+        [[ "$name" == "$want" ]] && return 0
+    done
+    return 1
+}
+
+install_wizard_model() {
+    local tag="$1"
+    require_sibling remote-init.sh || return 1
+    if on_gpu_vm; then
+        bash "$DIR/remote-init.sh" --model "$tag" --lang "$UI_LANG"
+        return
+    fi
+    bash "$DIR/init.sh" --session "$SESSION" --model "$tag" --lang "$UI_LANG"
+}
+
+pick_wizard_model() {
+    local where="$1" labels=() tags=() actions=() sel tag desc back
+    MODEL_NAMES=()
+    if [[ "$where" == "local" ]]; then
+        load_local_models || true
+    else
+        load_remote_models || true
+    fi
+    if [[ ${#MODEL_NAMES[@]} -gt 0 ]]; then
+        for tag in "${MODEL_NAMES[@]}"; do
+            labels+=("$tag")
+            tags+=("$tag")
+            actions+=(use)
+        done
+    fi
+    for tag in qwen3:14b qwen3:32b; do
+        if ! model_is_listed "$tag"; then
+            if [[ "$UI_LANG" == "en" ]]; then
+                labels+=("Install ${tag}")
+            else
+                labels+=("安装 ${tag}")
+            fi
+            tags+=("$tag")
+            actions+=(install)
+        fi
+    done
+    if [[ "$UI_LANG" == "en" ]]; then
+        labels+=("Back")
+        desc=$'Hermes needs 64000 tokens of context.\nEnter uses the highlighted model. qwen3:14b is the steadier choice on 40GB.'
+    else
+        labels+=("返回")
+        desc=$'Hermes 需要 64000 上下文。\n回车就是高亮的那个。40GB 上更稳的是 qwen3:14b。'
+    fi
+    sel=$(wizard_choose "模型" "$desc" "${labels[@]}")
+    if [[ ! "$sel" =~ ^[0-9]+$ ]]; then
+        return 1
+    fi
+    if (( sel < 0 || sel >= ${#labels[@]} )); then
+        return 1
+    fi
+    back="${labels[$sel]}"
+    if [[ "$back" == "返回" || "$back" == "Back" ]]; then
+        return 1
+    fi
+    tag="${tags[$sel]}"
+    if [[ "${actions[$sel]}" == "install" ]]; then
+        install_wizard_model "$tag" || return 1
+    fi
+    WIZARD_MODEL="$tag"
+}
+
+wizard_pick_session() {
+    local i sel n=0 indexes=() labels=()
+    WIZARD_SESSION=0
+    load_session_lines
+    for i in "${!SESS_NAMES[@]}"; do
+        if [[ "${SESS_SSH[$i]}" == 1 ]]; then
+            indexes+=("$i")
+            labels+=("${SESS_LABELS[$i]}")
+        fi
+    done
+    if [[ ${#indexes[@]} -eq 0 ]]; then
+        if [[ "$UI_LANG" == "en" ]]; then
+            err "No VM can be logged into. Open one first."
+        else
+            err "现在没有可以登录的机器。先开机并安装模型。"
+        fi
+        return 1
+    fi
+    if [[ ${#indexes[@]} -eq 1 ]]; then
+        apply_session_line "${SESS_LINES[${indexes[0]}]}"
+        WIZARD_SESSION=1
+        return 0
+    fi
+    if [[ "$UI_LANG" == "en" ]]; then
+        sel=$(wizard_choose "Which GPU" "The setup is written to this VM." "${labels[@]}")
+    else
+        sel=$(wizard_choose "哪一台 GPU" "配置会写到这台机器上。" "${labels[@]}")
+    fi
+    if [[ ! "$sel" =~ ^[0-9]+$ ]]; then
+        return 1
+    fi
+    if (( sel < 0 || sel >= ${#indexes[@]} )); then
+        return 1
+    fi
+    apply_session_line "${SESS_LINES[${indexes[$sel]}]}"
+    WIZARD_SESSION=1
+}
+
+hermes_quick_local() {
+    WIZARD_MODEL=""
+    pick_wizard_model local || return 1
+    install_hermes_local
+}
+
+hermes_quick_remote() {
+    WIZARD_MODEL=""
+    WIZARD_SESSION=0
+    wizard_pick_session || return 1
+    pick_wizard_model remote || return 1
+    install_hermes_remote
+}
+
+hermes_wizard_local() {
+    local sel desc
     while true; do
-        echo
         if [[ "$UI_LANG" == "en" ]]; then
-            show_menu_box "Colab GPU" \
-                "This script is running on the GPU VM." \
-                "1) Install models" \
-                "2) Install Hermes (Telegram agent)" \
-                "!Anyone who knows the bot username can make it run commands." \
-                "3) Install the simple bot (Telegram / WeCom)" \
-                "4) Enter chat" \
-                "0) Quit"
+            desc=$'This script is on the Colab GPU.\nThe model is local Ollama. Telegram needs only the bot token.\nAnyone who knows the bot username can make it run commands on this VM.'
+            sel=$(wizard_choose "How should Hermes be set up?" "$desc" \
+                "Quick setup — model and Telegram (recommended)" \
+                "Quit")
         else
-            show_menu_box "Colab GPU" \
-                "脚本就在这台显卡上运行。" \
-                "1) 安装模型" \
-                "2) 安装 Hermes 智能体（Telegram）" \
-                "!谁知道机器人用户名，谁都能让它在虚拟机上执行命令。" \
-                "3) 安装简单聊天机器人（Telegram / 企业微信）" \
-                "4) 进入 chat" \
-                "0) 退出"
+            desc=$'当前在 Colab GPU 上。\n模型用这台机器上的 Ollama。Telegram 只填 token。\n谁知道这个机器人用户名，谁都能让它在这台虚拟机上执行命令。'
+            sel=$(wizard_choose "怎样配置 Hermes？" "$desc" \
+                "快速配置 — 模型 + Telegram（推荐）" \
+                "退出")
         fi
-        echo
-        if [[ "$UI_LANG" == "en" ]]; then
-            choice=$(ask "Choose")
-        else
-            choice=$(ask "选择")
-        fi
-        case "$choice" in
-            0|q|Q|quit|exit) exit 0 ;;
-            1)
-                require_sibling remote-init.sh || continue
-                exec bash "$DIR/remote-init.sh"
-                ;;
-            2) install_hermes_local || true ;;
-            3) install_bot_local || true ;;
-            4) enter_chat_local || true ;;
-            *)
-                if [[ "$UI_LANG" == "en" ]]; then
-                    err "No such option: ${choice}"
-                else
-                    err "没有这个选项: ${choice}"
+        case "$sel" in
+            0)
+                if hermes_quick_local; then
+                    exit 0
                 fi
+                wizard_pause
                 ;;
+            *) exit 0 ;;
         esac
     done
 }
 
-external_home_panel() {
-    local choice
-    if [[ "$UI_LANG" == "en" ]]; then
-        info "This is an outside computer. The GPU stays on Colab."
-    else
-        info "当前在外部电脑上。GPU 在 Colab 里。"
+hermes_wizard_outside() {
+    local sel desc has_vm=0
+    load_session_lines
+    if [[ ${#SESS_NAMES[@]} -gt 0 ]]; then
+        has_vm=1
     fi
     while true; do
-        echo
-        show_runtime_status
-        echo
         if [[ "$UI_LANG" == "en" ]]; then
-            show_menu_box "Outside computer" \
-                "Pick what to do. --gpu, --model, and --all skip this panel." \
-                "1) Open a GPU and install models" \
-                "2) Install models on a running VM" \
-                "3) Install Hermes on a running VM" \
-                "!Anyone who knows the bot username can make it run commands." \
-                "4) Install the simple bot on a running VM" \
-                "5) Edit a local project" \
-                "6) Show the balance and running VMs" \
-                "7) Stop one VM" \
-                "0) Quit"
+            desc=$'This is an outside computer. The GPU stays on Colab.\nTelegram needs only the bot token.\nAnyone who knows the bot username can make it run commands on the VM.'
+            if [[ "$has_vm" == 1 ]]; then
+                sel=$(wizard_choose "How should Hermes be set up?" "$desc" \
+                    "Quick setup — model and Telegram (recommended)" \
+                    "Open a GPU and install models" \
+                    "Quit")
+            else
+                sel=$(wizard_choose "How should Hermes be set up?" "$desc" \
+                    "Open a GPU and install models" \
+                    "Quit")
+            fi
         else
-            show_menu_box "外部电脑" \
-                "选一项。带 --gpu、--model 或 --all 时会跳过这个面板。" \
-                "1) 开机并安装模型" \
-                "2) 给已经开着的机器安装模型" \
-                "3) 安装 Hermes 智能体（Telegram）" \
-                "!谁知道机器人用户名，谁都能让它在虚拟机上执行命令。" \
-                "4) 安装简单聊天机器人（Telegram / 企业微信）" \
-                "5) 改本机项目代码" \
-                "6) 查看余额和正在运行的机器" \
-                "7) 终止一台机器" \
-                "0) 退出"
+            desc=$'当前在外部电脑上。GPU 在 Colab 里。\nTelegram 只填 token。\n谁知道这个机器人用户名，谁都能让它在虚拟机上执行命令。'
+            if [[ "$has_vm" == 1 ]]; then
+                sel=$(wizard_choose "怎样配置 Hermes？" "$desc" \
+                    "快速配置 — 模型 + Telegram（推荐）" \
+                    "开机并安装模型" \
+                    "退出")
+            else
+                sel=$(wizard_choose "怎样配置 Hermes？" "$desc" \
+                    "开机并安装模型" \
+                    "退出")
+            fi
         fi
-        echo
-        if [[ "$UI_LANG" == "en" ]]; then
-            choice=$(ask "Choose")
-        else
-            choice=$(ask "选择")
+        if [[ "$has_vm" == 1 && "$sel" == 0 ]]; then
+            if hermes_quick_remote; then
+                exit 0
+            fi
+            wizard_pause
+            continue
         fi
-        case "$choice" in
-            0|q|Q|quit|exit) exit 0 ;;
-            1) return 0 ;;
-            2) install_models_remote || true ;;
-            3) install_hermes_remote || true ;;
-            4) install_bot_remote || true ;;
-            5) edit_local_code || true ;;
-            6) show_sessions_detail || true ;;
-            7) stop_from_panel || true ;;
-            *)
-                if [[ "$UI_LANG" == "en" ]]; then
-                    err "No such option: ${choice}"
-                else
-                    err "没有这个选项: ${choice}"
-                fi
-                ;;
-        esac
+        if [[ "$has_vm" == 1 && "$sel" == 1 ]]; then
+            LANG_SET=1
+            return 0
+        fi
+        if [[ "$has_vm" == 0 && "$sel" == 0 ]]; then
+            LANG_SET=1
+            return 0
+        fi
+        exit 0
     done
 }
 
 run_on_gpu() {
     local args=()
     if [[ -t 0 && "$GPU_SET" == 0 && -z "$MODEL_ARG" && "$INSTALL_ALL" == 0 ]]; then
-        gpu_home_panel
+        hermes_wizard_local
         exit 0
     fi
     require_sibling remote-init.sh
@@ -1298,11 +1597,7 @@ fi
 
 if [[ -t 0 && "$GPU_SET" == 0 && -z "$MODEL_ARG" && "$INSTALL_ALL" == 0 ]]; then
     prepare_colab
-    if [[ "$LANG_SET" == 0 ]]; then
-        choose_lang
-        LANG_SET=1
-    fi
-    external_home_panel
+    hermes_wizard_outside
 fi
 
 if [[ -t 0 && "$LANG_SET" == 0 ]]; then
