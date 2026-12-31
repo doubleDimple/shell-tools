@@ -126,6 +126,31 @@ colab-code --tunnel
 
 接口是 `http://127.0.0.1:11434/v1`。这个窗口不要关。模型名是安装时生成的编程模型，例如 `qwen3-32b-code`。
 
+## 手机上自己聊
+
+机器人只回复白名单里的人，调用虚拟机上的 Ollama。Telegram 用长轮询。微信用企业微信智能机器人的出站长连接，不需要公网地址。个人微信没有这种官方接口，脚本不登录个人微信。
+
+白名单留空时，机器人会告诉你自己的 ID，但不会调用模型。把 ID 填进去并重新启动后，名单以外的人不再收到回复。群消息直接忽略。发送「新对话」清空上下文。
+
+先在虚拟机上装好模型，再登录：
+
+```bash
+colab ssh -s a100
+bash <(curl -fsSL https://raw.githubusercontent.com/doubleDimple/shell-tools/master/google-colab/bot.sh)
+```
+
+第一次运行会写 `/root/colab-bot.env`。填好后再运行。加 `--daemon` 会放到后台，然后可以退出 SSH。
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/doubleDimple/shell-tools/master/google-colab/bot.sh) --daemon
+```
+
+Telegram：在 BotFather 创建机器人，把 token 写到 `TG_BOT_TOKEN`，把自己的数字 ID 写到 `TG_ALLOWED_IDS`。
+
+企业微信：工作台 → 智能机器人 → API 模式 → 使用长连接。把 BotID 和 Secret 写到 `WECOM_BOT_ID`、`WECOM_BOT_SECRET`，把自己的 userid 写到 `WECOM_ALLOWED_IDS`。Secret 只显示一次。
+
+配置示例在 `bot.env.example`。填好的 `/root/colab-bot.env` 不要提交。机器大约 24 小时会被清掉，token 和机器人会一起没，要重新写配置再启动。机器人开着，计算单元也继续扣。
+
 ## 常用命令
 
 会话名就是显卡小写：`t4`、`l4`、`a100`、`g4`、`h100`。

@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# 在 Colab 虚拟机里运行，把本机 Ollama 接到自己的 Telegram 和企业微信。
+#   bash <(curl -fsSL https://raw.githubusercontent.com/doubleDimple/shell-tools/master/google-colab/bot.sh)
+# 个人微信没有官方的出站接口。这里的微信是企业微信智能机器人长连接。
+set -euo pipefail
+
+ENV_FILE=/root/colab-bot.env
+LOG=/var/log/colab-bot.log
+PID_FILE=/var/run/colab-bot.pid
+RAW=https://raw.githubusercontent.com/doubleDimple/shell-tools/master/google-colab/bot.py
+
+if ! curl -sf --max-time 2 http://127.0.0.1:11434/api/version >/dev/null; then
+    echo "这台机器上的 Ollama 没在 127.0.0.1:11434 听。先完成模型安装，再在 colab ssh 里运行本脚本。" >&2
+    exit 1
+fi
+
+if [[ ! -f "$ENV_FILE" ]]; then
+    cat >"$ENV_FILE" <<'EOF'
+# 只回复下面名单里的人。名单先留空也可以：机器人会回你的 ID，但不会调用模型。
+# 多个 ID 用英文逗号分隔。不要把这个文件提交到仓库。
+OLLAMA_MODEL=
+TG_BOT_TOKEN=
+TG_ALLOWED_IDS=
+WECOM_BOT_ID=
+WECOM_BOT_SECRET=
+WECOM_ALLOWED_IDS=
+EOF
+    chmod 600 "$ENV_FILE"
+    echo "已写好 $ENV_FILE。填上 token 和机器人凭据后再运行一次。" >&2
+    exit 1
+fi
+
+set -a
+# shellcheck disable=SC1090
+source "$ENV_FILE"
+set +a
+
+if [[ -z "${OLLAMA_MODEL:-}" && -f /usr/local/bin/chat ]]; then
+    OLLAMA_MODEL=$(sed -n 's/^exec ollama run \([^ ]*\).*/\1/p' /usr/local/bin/chat | head -n 1)
+    export OLLAMA_MODEL
+fi
+
+if ! python3 -c 'import websockets' >/dev/null 2>&1; then
+    python3 -m pip install -q websockets
+fi
+
+SRC=${BASH_SOURCE[0]:-}
+if [[ -n "$SRC" && -f "$(dirname "$SRC")/bot.py" ]]; then
+    BOT_PY="$(cd "$(dirname "$SRC")" && pwd)/bot.py"
+else
+    BOT_PY=/tmp/google-colab-bot.py
+    curl -fsSL "$RAW" -o "$BOT_PY"
+fi
+
+DAEMON=0
+if [[ "${1:-}" == "--daemon" ]]; then
+    DAEMON=1
+fi
+
+if [[ "$DAEMON" == 1 ]]; then
+    if [[ -f "$PID_FILE" ]] && kill -0 "$(cat "$PID_FILE")" >/dev/null 2>&1; then
+        echo "机器人已在运行，pid $(cat "$PID_FILE")。日志在 $LOG" >&2
+        exit 0
+    fi
+    nohup python3 "$BOT_PY" >>"$LOG" 2>&1 &
+    echo $! >"$PID_FILE"
+    echo "已在后台启动，pid $(cat "$PID_FILE")。日志: $LOG"
+    echo "可以退出这条 SSH。机器回收后机器人会一起停，要重新运行。"
+    exit 0
+fi
+
+exec python3 "$BOT_PY"
