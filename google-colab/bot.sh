@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# 在 Colab 虚拟机里运行，把本机 Ollama 接到自己的 Telegram 和企业微信。
+# 在 Colab 虚拟机里运行，把本机 Ollama 接到企业微信，或做一个简单的 Telegram 对话。
+# Telegram 上要 Hermes（爱马仕）那种能执行命令的智能体，改跑 hermes.sh。
 #   bash <(curl -fsSL https://raw.githubusercontent.com/doubleDimple/shell-tools/master/google-colab/bot.sh)
 # 个人微信没有官方的出站接口。这里的微信是企业微信智能机器人长连接。
 set -euo pipefail
