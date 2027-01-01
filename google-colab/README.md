@@ -4,6 +4,8 @@
 
 ## 快速上手
 
+**用手机管理 Colab**　按 [VPS 安装和 Telegram 绑定步骤](#在-vps-上安装和运行-colab-setup) 操作。关闭 Mac 后仍可使用管理菜单。
+
 **查命令**可以直接运行 `colab-setup --help` 或 `colab-setup -h`。速查表按 GPU 型号列出开机配置 Telegram、修改已有机器的权限、复用已保存权限的完整命令，也包含开启群问答、备份和关机步骤。查看帮助无需登录，不会申请机器。
 
 **在 Mac 上**，已[配置快捷命令](#在-mac-上配置快捷命令)的用户可在任意目录运行 `colab-setup` 打开控制台。尚未配置时，在仓库根目录把下文的 `colab-setup` 换成 `bash google-colab/setup.sh` 即可。首次登录或挂载网盘时按提示完成 Google 授权。
@@ -16,16 +18,20 @@ colab-setup --gpu A100 --drive
 
 ### 在 VPS 上安装和运行 colab-setup
 
-下列命令全部在你信任的 VPS 上执行。VPS 运行 `colab-setup` 和官方 Colab CLI，保存自己的 Google 登录状态。模型、Hermes 和 Telegram 网关运行在 Colab GPU 上。无需 Mac 传文件。
+**管理机器人常驻 VPS**，只接受你本人在 Telegram 私聊中的操作。即使 Colab 回收了 GPU，你也能用手机查看余额、重新选卡开机。**聊天机器人和模型运行在 Colab GPU 上**，需要聊天时再单独配置。两个机器人各用一枚令牌。
 
-以 Ubuntu / Debian 为例，先安装依赖。已用 root 登录时可省略 `sudo`。
+#### 第 1 步　在 VPS 安装依赖
+
+以下以 Ubuntu / Debian 为例。已用 root 登录时省略 `sudo`。后续请一直使用同一个 VPS 用户。
 
 ```bash
 sudo apt-get update
 sudo apt-get install -y ca-certificates curl tar python3 python3-venv openssh-client tmux
 ```
 
-以下命令只在当前用户目录安装或更新脚本，不登录 Google，也不会申请 GPU。安装程序只更新它自己管理的文件。日后更新时重新运行即可。
+#### 第 2 步　下载并检查 colab-setup
+
+直接在 VPS 执行，无需从 Mac 传文件。安装程序只在当前用户目录安装或更新脚本，不登录 Google，也不会申请 GPU。
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/doubleDimple/shell-tools/master/google-colab/install.sh | bash
@@ -33,53 +39,86 @@ export PATH="$HOME/.local/bin:$PATH"
 colab-setup --help
 ```
 
-如果新登录时找不到命令，可将上面的 `export` 加到 `~/.bashrc` 或 `~/.zshrc`，也可以直接使用 `~/.local/bin/colab-setup`。
+在帮助里看到 `--manager-setup` 就说明已安装支持管理菜单的版本。如果新登录时找不到命令，可将上面的 `export` 加到 `~/.bashrc` 或 `~/.zshrc`，也可以直接使用 `~/.local/bin/colab-setup`。
 
-#### 在 Telegram 私聊管理 VPS 上的 colab-setup
+#### 第 3 步　创建专用的 Telegram 管理机器人
 
-**管理机器人在 VPS 上常驻，Colab 没有开机时也能使用。** 它只接受绑定的 Telegram 个人数字 ID 在私聊中的操作。管理机器人不需要 GPU、模型或 Drive 权限。请通过 [@BotFather](https://t.me/BotFather) 的 `/newbot` 新建一个专用机器人。与 Hermes 共用同一个令牌会导致两个进程争抢消息。
-
-先在 VPS 新建一个终端会话。
+1. 在 Telegram 私聊 [@BotFather](https://t.me/BotFather)，发送 `/newbot`，按提示设置名称和用户名，保存新机器人的 Token。与 Hermes 共用令牌会导致两个进程争抢消息。
+2. 准备自己的 Telegram 个人数字 ID（正数）。不要填写群 ID 或用户名。
+3. 在 [Google Cloud 项目列表](https://console.cloud.google.com/cloud-resource-manager) 找到项目 ID，确认该项目已启用 [Colab API](https://console.cloud.google.com/apis/library/colaboratory.googleapis.com)。若此前用本脚本在 Mac 上开过 A100，也可以在 **Mac** 上执行以下命令查看原项目 ID。
 
 ```bash
-tmux new -s colab-manager
+cat ~/.config/google-colab/cloud-project
 ```
 
-进入 tmux 后执行以下命令。需要中英双语菜单时加 `--telegram-lang both`，仅需英文时加 `--lang en`。
+#### 第 4 步　在 VPS 绑定并启动管理机器人
+
+在 VPS 的普通 SSH 终端执行以下命令。它会创建 `colab-manager` 会话，已有同名会话时会[直接进入原会话](https://man.openbsd.org/tmux#new-session)。
+
+```bash
+tmux new-session -A -s colab-manager
+```
+
+> **看到 `duplicate session: colab-manager`** 表示该终端会话已经存在。若底部已有 tmux 状态栏，运行 `tmux display-message -p '#S'` 查看当前会话名。显示 `colab-manager` 就直接继续。如果在其他会话，运行 `tmux switch-client -t colab-manager`。无需删除重建。
+
+进入后，若已显示「管理菜单已启动」，直接到第 5 步。若看到命令提示符，首次绑定运行下面这条命令。默认中文，需要中英双语菜单时加 `--telegram-lang both`，仅需英文时加 `--lang en`。
 
 ```bash
 ~/.local/bin/colab-setup --manager-setup
 ```
 
-1. 输入管理机器人的令牌和自己的 Telegram 个人数字 ID（正数）。令牌输入时不回显。不要用群 ID 或用户名。
-2. 填写已启用 [Colab API](https://console.cloud.google.com/apis/library/colaboratory.googleapis.com) 的 Google Cloud 项目 ID。可在 [Google Cloud 项目列表](https://console.cloud.google.com/cloud-resource-manager) 查看。若此前在其他电脑上开过 A100，原项目 ID 也可在那台电脑的 `~/.config/google-colab/cloud-project` 中查看。留空且没有默认项目时，仍能查会话、余额和关机，开机前需重新绑定并填入项目。
-3. 按终端提示在浏览器中完成 Google 授权。只在 VPS 终端输入授权码。绑定不会申请机器。看到机器人用户名后，在手机上私聊该机器人发送 `/start` 或 `/menu`。
-4. 在 VPS 终端按 `Ctrl+B`，松开再按 `D`，即可断开 SSH。重新登录时用 `tmux attach -t colab-manager` 回到管理终端。
+首次启动会安装官方 Colab CLI。按顺序输入管理机器人 Token（输入时不回显）、个人数字 ID 和 Google Cloud 项目 ID。项目留空且没有默认值时，仍能查会话、余额和关机，开机前需重新绑定并填入项目。
+
+按提示用手机或电脑浏览器打开 Google 授权链接，授权码只粘贴回 VPS 终端。看到「管理菜单已启动」后继续下一步。**绑定本身不会开机。**
+
+#### 第 5 步　在手机上使用管理菜单
+
+私聊刚创建的管理机器人，发送 `/start` 或 `/menu`。第一次建议先点 **算力余额**，无需开机就能检查连接。
 
 | 私聊菜单 | 操作 |
 | --- | --- |
-| 选 GPU 开机 | 选择 T4、L4、A100、G4、H100，T4 和 A100 可选 High-RAM。确认后申请一次，开机后持续消耗算力。已运行同名或同型号机器时不会再申请 |
+| 选 GPU 开机 | 选 T4、L4、A100、G4 或 H100，再点「确认开机」。T4 和 A100 可选 High-RAM。开机后持续消耗算力。已有同名或同型号机器时不会再申请 |
 | 运行中 | 从 Colab 查询在用的会话、硬件和内存规格，`?` 表示 VPS 尚未登记会话名 |
 | 算力余额 | 查询账号剩余计算单元、每小时用量和当前机器数 |
-| 选择关机 | 选中一台并确认，关机清空该虚拟机磁盘。请先自行确认备份，管理机器人不会自动备份 |
+| 选择关机 | 先核对备份，再选中一台并点「确认关机」。**关机会清空这台虚拟机的磁盘**，管理机器人不会自动备份 |
 
-开机和关机确认按钮仅一次有效，90 秒后失效。只使用最新一条菜单，需要时发送 `/menu`。管理机器人不会执行聊天中的命令，也不会自动重开已被回收的机器。**开机仅分配 GPU**，成功后菜单会给出使用该会话配置 Hermes 的命令。在 VPS 的另一个 tmux 终端中操作，模型选择和 Google Drive 授权仍在终端完成。
+开机和关机确认按钮仅一次有效，90 秒后失效。只用最新一条菜单，过期后发送 `/menu`。管理机器人不会执行聊天中的命令，也不会自动重开已被回收的机器。
 
-管理机器人令牌和管理员 ID 保存在 VPS 当前用户的 `~/.config/google-colab/manager.json`（权限 `600`）。它们不会同步到 Colab 或 Drive。要改配置，回到管理终端按 `Ctrl+C`，再执行 `~/.local/bin/colab-setup --manager-setup`。更新脚本后用 `~/.local/bin/colab-setup --manager` 重启管理进程即可沿用配置。VPS 重启后需要重新进入 tmux 启动。没有可用系统钥匙串时可能要重新授权 Google。
+#### 第 6 步　断开 SSH 后继续管理
+
+确认手机菜单有响应后，在 VPS 终端先按 `Ctrl+B`，松开再按 `D`。看到 `detached` 后即可断开 SSH、关闭 Mac。管理进程留在 VPS 上。下次登录 VPS 时用下面的命令返回原终端。
+
+```bash
+tmux attach -t colab-manager
+```
+
+**更新或重启**　更新脚本时重新执行第 2 步。回到管理终端按 `Ctrl+C` 停止旧进程，然后运行下方命令沿用保存的配置。若 VPS 已重启，先重新运行 `tmux new-session -A -s colab-manager`。没有可用系统钥匙串时可能需要再次授权 Google。
+
+```bash
+~/.local/bin/colab-setup --manager
+```
+
+要更改绑定，先停止旧管理进程，再按第 4 步运行 `~/.local/bin/colab-setup --manager-setup`。管理机器人令牌和管理员 ID 保存在 VPS 当前用户的 `~/.config/google-colab/manager.json`（权限 `600`），不会同步到 Colab 或 Drive。
 
 #### 在独立终端运行 Hermes 聊天机器人
 
-先运行 `tmux new -s colab`。进入新终端后，按需执行下面**一条**命令。已经通过管理菜单开机时用 `--session`，填写管理菜单返回的会话名。
+**管理菜单开机仅分配 GPU。** 如果还要运行 Hermes 聊天机器人，在 VPS 上另开一个 tmux 会话，保留管理进程。
 
 ```bash
-# 申请或复用 A100，手动选模型、设置 TG、挂载 Drive，机器人提示中英同显
-colab-setup --gpu A100 --telegram-setup --foreground --drive --telegram-lang both
+tmux new -s colab
+```
 
-# 只在已有机器上继续安装
+进入新终端后，按需执行下面**一条**命令。已从手机开机时直接使用管理机器人返回的 `--session` 命令，选择模型并输入独立的聊天机器人 Token。
+
+```bash
+# 已从管理菜单开机，在该会话上安装。将 a100 换成实际会话名
 colab-setup --session a100 --telegram-setup --foreground --drive --telegram-lang both
 
 # 原网关已停止，在同一台机器上复用已保存的权限
 colab-setup --session a100 --telegram --foreground --drive
+
+# 还未开机时，直接在终端申请或复用 A100，并配置聊天机器人
+colab-setup --gpu A100 --telegram-setup --foreground --drive --telegram-lang both
 ```
 
 首次运行会安装官方 CLI。用手机或电脑浏览器打开终端给出的 Google 链接，授权码只粘贴回自己的 VPS 终端。按提示另行授权 Drive。确认机器人能回复后，先按 `Ctrl+B`，松开再按 `D`，即可断开 SSH 或关闭 Mac。
