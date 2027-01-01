@@ -23,6 +23,8 @@ if [[ ! -f "$ENV_FILE" ]]; then
 # 多个 ID 用英文逗号分隔。不要把这个文件提交到仓库。
 OLLAMA_MODEL=
 TG_BOT_TOKEN=
+# Telegram 固定回复可选 zh、en 或 both。
+TG_LANG=zh
 TG_ALLOWED_IDS=
 TG_CHAT_GROUP_IDS=
 WECOM_BOT_ID=
@@ -66,7 +68,7 @@ else
     mkdir -p "$BOT_DIR"
     BOT_PY="$BOT_DIR/bot.py"
     curl -fsSL "$RAW/bot.py" -o "$BOT_PY"
-    if [[ -n "${TG_CHAT_GROUP_IDS:-}" ]]; then
+    if [[ -n "${TG_BOT_TOKEN:-}" ]]; then
         curl -fsSL "$RAW/telegram_roles.py" -o "$BOT_DIR/telegram_roles.py"
     fi
 fi

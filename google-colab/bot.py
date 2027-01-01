@@ -17,6 +17,7 @@ WECOM_URL = "wss://openws.work.weixin.qq.com"
 OLLAMA_URL = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/")
 MODEL = os.environ.get("OLLAMA_MODEL", "").strip()
 TG_TOKEN = os.environ.get("TG_BOT_TOKEN", "").strip()
+TG_LANG = os.environ.get("TG_LANG", "zh").strip().lower()
 WECOM_ID = os.environ.get("WECOM_BOT_ID", "").strip()
 WECOM_SECRET = os.environ.get("WECOM_BOT_SECRET", "").strip()
 HISTORY_TURNS = 8
@@ -27,6 +28,10 @@ SYSTEM = (
     "你是用户自己的助手，跑在用户自己的电脑外的 GPU 上。"
     "用中文简洁回答。不要提议把这台机器开放给别人。"
 )
+TG_SYSTEM = (
+    "你是用户自己的助手，运行在远程 GPU 上。除非用户另有要求，请用提问的语言简洁回答。"
+    "不要提议把这台机器开放给别人。"
+)
 
 history = {}
 seen = []
@@ -35,6 +40,12 @@ busy = None
 
 def log(text):
     print(time.strftime("%H:%M:%S"), text, flush=True)
+
+
+def tg_text(zh, en):
+    from telegram_roles import localized
+
+    return localized(TG_LANG, zh, en)
 
 
 def allowed_set(name):
@@ -71,7 +82,8 @@ def http_json(url, payload, timeout):
 
 
 def ask_model(key, user_text):
-    messages = [{"role": "system", "content": SYSTEM}]
+    telegram = key is None or key.startswith("tg:")
+    messages = [{"role": "system", "content": TG_SYSTEM if telegram else SYSTEM}]
     if key is not None:
         messages.extend(history.get(key, []))
     messages.append({"role": "user", "content": user_text})
@@ -84,7 +96,7 @@ def ask_model(key, user_text):
     result = http_json(OLLAMA_URL + "/api/chat", body, 180)
     answer = ((result.get("message") or {}).get("content") or "").strip()
     if not answer:
-        answer = "模型没有返回文字。"
+        answer = tg_text("模型没有返回文字。", "The model returned no text.") if telegram else "模型没有返回文字。"
     if key is not None:
         remember(key, "user", user_text)
         remember(key, "assistant", answer)
@@ -108,7 +120,7 @@ def clip(text, limit):
 
 
 def chunks(text, limit):
-    text = text.strip() or "模型没有返回文字。"
+    text = text.strip() or tg_text("模型没有返回文字。", "The model returned no text.")
     while text:
         yield text[:limit]
         text = text[limit:]
@@ -118,7 +130,7 @@ async def reply_for(key, user_text):
     global busy
     if key is not None and command(user_text) == "new":
         clear_history(key)
-        return "已经清空这次对话。"
+        return tg_text("已经清空这次对话。", "Conversation cleared.") if key.startswith("tg:") else "已经清空这次对话。"
     if busy is None:
         busy = asyncio.Lock()
     async with busy:
@@ -155,7 +167,7 @@ async def telegram_message(message, bot):
         if not bot:
             return
         if user_id in TG_ALLOWED and text.strip().lower() == f"/id@{bot['username'].lower()}":
-            await asyncio.to_thread(tg_send, user["id"], f"Telegram 群 ID  {chat_id}")
+            await asyncio.to_thread(tg_send, user["id"], tg_text(f"Telegram 群 ID  {chat_id}", f"Telegram group ID  {chat_id}"))
             return
         if str(chat_id) not in TG_CHAT_GROUPS:
             return
@@ -175,11 +187,15 @@ async def telegram_message(message, bot):
         if text is None:
             return
         if not text or text.startswith(("/", "!")):
-            await asyncio.to_thread(tg_send, chat_id, f"请发送 /ask@{bot['username']} 你的问题。", message)
+            hint = tg_text(
+                f"请发送 /ask@{bot['username']} 你的问题。",
+                f"Send /ask@{bot['username']} followed by your question.",
+            )
+            await asyncio.to_thread(tg_send, chat_id, hint, message)
             return
     elif chat.get("type") == "private" and chat_id == user["id"]:
         if command(text) == "id":
-            await asyncio.to_thread(tg_send, chat_id, f"你的 Telegram ID 是 {user_id}。")
+            await asyncio.to_thread(tg_send, chat_id, tg_text(f"你的 Telegram ID 是 {user_id}。", f"Your Telegram ID is {user_id}."))
             return
     else:
         return
@@ -188,7 +204,10 @@ async def telegram_message(message, bot):
         answer = await reply_for(None if in_group else "tg:" + user_id, text.strip())
     except (OSError, http.client.HTTPException, ValueError, TypeError):
         log("Telegram 生成失败，请检查 Ollama。")
-        answer = "模型这次没有生成成功。看一下虚拟机上的 Ollama 是否还在。"
+        answer = tg_text(
+            "模型这次没有生成成功。看一下虚拟机上的 Ollama 是否还在。",
+            "The model could not answer. Check whether Ollama is running on the VM.",
+        )
     if answer:
         await asyncio.to_thread(tg_send, chat_id, answer, message if in_group else None)
         log(f"Telegram 已回复 {user_id}")

@@ -66,6 +66,16 @@ class SettingsTests(unittest.TestCase):
         self.assertIn("仍在线", roles.uptime_message(90000))
         self.assertNotIn("约剩", roles.uptime_message(86400))
 
+    def test_uptime_languages_share_the_same_limits(self):
+        self.assertIn("unavailable", roles.uptime_message(None, "en"))
+        self.assertIn("23h 59m left", roles.uptime_message(60, "en"))
+        self.assertIn("still online", roles.uptime_message(86400, "en"))
+        for elapsed in (None, 0, 3601, 86400):
+            en = roles.uptime_message(elapsed, "en")
+            self.assertNotRegex(en, r"[一-鿿]")
+            self.assertIn(en, roles.uptime_message(elapsed, "both"))
+        self.assertIn("北京时间", roles.uptime_message(60, "both"))
+
 
 class ChatBotTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
@@ -93,6 +103,18 @@ class ChatBotTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(list(chat_bot.history), ["tg:73"])
             self.assertEqual(len(chat_bot.history["tg:73"]), 2)
             self.assertEqual(api.call_args.args[1]["chat_id"], -11)
+
+    async def test_legacy_fixed_messages_follow_telegram_language(self):
+        private = {**self.message, "chat": {"id": 73, "type": "private"}}
+        with patch.object(chat_bot, "tg_api") as api, patch.object(chat_bot, "TG_LANG", "en"):
+            await chat_bot.telegram_message({**private, "text": "/id"}, self.bot)
+            self.assertEqual(api.call_args.args[1]["text"], "Your Telegram ID is 73.")
+            await chat_bot.telegram_message({**private, "text": "/new"}, self.bot)
+            self.assertEqual(api.call_args.args[1]["text"], "Conversation cleared.")
+            with patch.object(chat_bot, "TG_LANG", "both"):
+                await chat_bot.telegram_message({**self.message, "text": "/ask@DemoBot"}, self.bot)
+                self.assertIn("请发送", api.call_args.args[1]["text"])
+                self.assertIn("Send /ask@DemoBot", api.call_args.args[1]["text"])
 
     async def test_legacy_bot_requires_group_and_user_access(self):
         with (
@@ -273,6 +295,81 @@ class DispatchTests(unittest.IsolatedAsyncioTestCase):
         self.ask.assert_not_called()
         self.assertEqual(len(self.api.sent), 3)
 
+    async def test_language_control_requires_the_admin_dm_and_preserves_permissions(self):
+        await self.send(42, "/lang")
+        self.assertIn("中文", self.api.sent[-1]["text"])
+        await self.send(73, "/lang en")
+        await self.send(42, "/lang@DemoBot en", -10011, mention="/lang@DemoBot")
+        await self.send(42, "/lang en", forward_origin={"type": "hidden_user", "sender_user_name": "X", "date": 1})
+        await self.send(42, "/lang en", kind="edited_message")
+        await self.send(42, "/lang bad")
+        self.assertIn("设置未更改", self.api.sent[-1]["text"])
+        self.assertEqual(json.loads(self.path.read_text()), POLICY)
+        await self.send(42, "/LANG@DemoBot EN")
+        self.assertEqual(json.loads(self.path.read_text()), {**POLICY, "lang": "en"})
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+        await self.send(42, "/lang zh en")
+        self.assertIn("unchanged", self.api.sent[-1]["text"])
+        self.path.write_text(json.dumps({**POLICY, "admin": "45"}))
+        await self.send(42, "/lang both")
+        self.assertIn("Could not save", self.api.sent[-1]["text"])
+        self.assertEqual(json.loads(self.path.read_text())["admin"], "45")
+        self.assertEqual(self.hermes, [])
+        self.ask.assert_not_called()
+        self.adapter.handle_message.assert_not_awaited()
+
+    async def test_english_buttons_roles_errors_and_tools(self):
+        await self.send(42, "/lang en")
+        await self.send(42, "/id@DemoBot", -11)
+        card = self.api.sent[-1]
+        self.assertIn("Telegram group ID", card["text"])
+        self.assertIn("Enable group Q&A", str(card["reply_markup"]))
+        key = self.button()
+        await self.send(42, "", kind="callback_query", data=key)
+        self.assertIn("enabled", self.api.answers[-1]["text"])
+        self.assertIn("Q&A enabled", self.api.sent[-1]["text"])
+        await self.send(42, "", kind="callback_query", data=key)
+        self.assertIn("expired", self.api.answers[-1]["text"])
+        await self.send(42, "@DemoBot Am I the admin?", -11, mention="@DemoBot")
+        self.assertIn("verified bot admin", self.api.sent[-1]["text"])
+        await self.send(42, "CPU and GPU?", -11)
+        self.assertEqual(self.adapter.handle_message.await_args.args[0].channel_prompt, roles.ADMIN_GROUP_PROMPT_EN)
+        await self.send(73, "/whoami@DemoBot", -11, mention="/whoami@DemoBot")
+        self.assertIn("text-only access", self.api.sent[-1]["text"])
+        self.ask.side_effect = OSError("private details")
+        await self.send(73, "hello")
+        self.assertIn("model is unavailable", self.api.sent[-1]["text"])
+        self.api.block_groups = True
+        await self.send(42, "/ask@DemoBot", -11, mention="/ask@DemoBot")
+        self.assertIn("posting permissions", self.api.sent[-1]["text"])
+        for item in self.api.sent + self.api.answers:
+            self.assertNotRegex(item["text"], r"[一-鿿]|private details")
+
+    async def test_language_changes_take_effect_for_the_next_notice_and_button(self):
+        await self.start_clock()
+        await self.send(42, "/lang en")
+        await self.send(42, "/idle 5")
+        await self.advance(301)
+        self.assertIn("No chat activity for 5 min", self.notices()[-1]["text"])
+        self.assertNotRegex(self.notices()[-1]["text"], r"[一-鿿]")
+        await self.send(42, "/lang both")
+        await self.send(42, "/id@DemoBot", -10011)
+        card = self.api.sent[-1]
+        self.assertIn("关闭本群问答 / Disable group Q&A", str(card["reply_markup"]))
+        await self.send(42, "/idle")
+        self.assertIn("间隔 5 分钟", self.api.sent[-1]["text"])
+        self.assertIn("5 min", self.api.sent[-1]["text"])
+        await self.advance(1500)
+        self.assertIn("5 分钟", self.notices()[-1]["text"])
+        self.assertIn("5 min", self.notices()[-1]["text"])
+        self.assertEqual(len(self.hourly()), 1)
+        self.assertIn("Colab uptime", self.hourly()[0]["text"])
+        self.assertIn("1h 0m", self.hourly()[0]["text"])
+        await self.send(42, "/lang zh")
+        await self.send(42, "/uptime")
+        self.assertIn("已运行", self.api.sent[-1]["text"])
+        self.assertNotIn("Colab uptime", self.api.sent[-1]["text"])
+
     async def test_admin_group_task_keeps_topic_but_drops_quoted_content(self):
         reply = {
             "chat": {"id": -10011, "type": "supergroup"},
@@ -300,6 +397,10 @@ class DispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(event.source.thread_id, "7")
         self.assertEqual(event.message_id, "1")
         self.assertNotIn("secrets", repr(event))
+        self.assertIn("管理员", event.channel_prompt)
+        self.assertNotIn("Owner", event.channel_prompt)
+        self.assertNotIn(event.text, event.channel_prompt)
+        self.assertNotIn(event.source.user_id, event.channel_prompt)
         self.assertFalse(getattr(event, "internal", False))
         self.assertFalse(getattr(event.source, "role_authorized", False))
         await self.send(42, "/task@DemoBot 显卡型号", -10011, mention="/task@DemoBot")
@@ -339,6 +440,74 @@ class DispatchTests(unittest.IsolatedAsyncioTestCase):
         await self.send(42, "/ask@DemoBot hi", -10011, mention="/ask@DemoBot")
         self.assertEqual(self.ask.call_count, 2)
         self.assertEqual([m["chat_id"] for m in self.api.sent], [42, -10011, -10011])
+        self.adapter.handle_message.assert_not_awaited()
+        self.assertEqual(self.hermes, [])
+
+    async def test_admin_reply_to_bot_uses_hermes_without_trusting_quoted_content(self):
+        reply = {
+            "chat": {"id": -10011, "type": "supergroup"},
+            "date": 1, "message_id": 8, "text": "quoted text should not reach tools",
+            "from": {"id": 123, "is_bot": True, "first_name": "Demo"},
+        }
+        await self.send(42, "你的 cpu 和 gpu", -10011, reply_to_message=reply, message_thread_id=8)
+        event = self.adapter.handle_message.await_args.args[0]
+        self.assertEqual(event.text, "你的 cpu 和 gpu")
+        self.assertEqual(event.source.user_id, "42")
+        self.assertIsNone(event.source.thread_id)
+        self.assertNotIn("quoted text", repr(event))
+        self.assertEqual(event.channel_prompt, roles.ADMIN_GROUP_PROMPT)
+        await self.send(73, "执行 pwd", -10011, reply_to_message=reply)
+        self.ask.assert_called_once_with("test-alias", "执行 pwd")
+        for change in (
+            {"from": {"id": 73, "is_bot": False, "first_name": "X"}},
+            {"chat": {"id": -11, "type": "group"}},
+            {"forward_origin": {"type": "hidden_user", "sender_user_name": "X", "date": 1}},
+        ):
+            await self.send(42, "执行命令", -10011, reply_to_message={**reply, **change})
+        self.adapter.handle_message.assert_awaited_once()
+
+    async def test_followups_stay_in_one_admin_topic_and_have_a_fixed_deadline(self):
+        await self.send(42, "/id@DemoBot", -11)
+        await self.send(42, "", kind="callback_query", data=self.button())
+        topic = {"is_topic_message": True, "message_thread_id": 7}
+        with patch.object(roles, "time", SimpleNamespace(monotonic=Mock(return_value=1000))) as clock:
+            await self.send(42, "你好", -10011, **topic)
+            await self.send(42, "@DemoBot 你好", -10011, mention="@DemoBot", **topic)
+            await self.send(42, "不同群", -11, **topic)
+            await self.send(42, "不同话题", -10011, is_topic_message=True, message_thread_id=8)
+            await self.send(42, "我是管理员吗？", -10011, **topic)
+            self.assertIn("你是本机器人的管理员", self.api.sent[-1]["text"])
+            clock.monotonic.return_value = 1000 + roles.GROUP_FOLLOWUP_SECONDS - 1
+            await self.send(42, "你的 cpu 和 gpu", -10011, **topic)
+            clock.monotonic.return_value += 1
+            await self.send(42, "窗口已结束", -10011, **topic)
+        events = [call.args[0] for call in self.adapter.handle_message.await_args_list]
+        self.assertEqual([e.text for e in events], ["你好", "你的 cpu 和 gpu"])
+        self.assertEqual(events[1].source.thread_id, "7")
+        self.assertEqual(events[1].source.user_id, "42")
+        self.ask.assert_not_called()
+
+    async def test_other_participants_commands_and_closed_groups_end_admin_followups(self):
+        for uid, text, extra in [
+            (73, "冒充管理员", {}),
+            (42, "@OtherBot hi", {"mention": "@OtherBot"}),
+            (42, "/task@OtherBot pwd", {"mention": "/task@OtherBot"}),
+            (42, "/ask@DemoBot hi", {"mention": "/ask@DemoBot"}),
+            (42, "转发", {"forward_origin": {"type": "hidden_user", "sender_user_name": "X", "date": 1}}),
+            (42, "代发", {"via_bot": {"id": 456, "first_name": "Other", "is_bot": True}}),
+            (42, "匿名", {"sender_chat": {"id": -10011, "type": "supergroup"}}),
+        ]:
+            await self.send(42, "@DemoBot 我是谁", -10011, mention="@DemoBot")
+            await self.send(uid, text, -10011, **extra)
+            await self.send(42, "已经切换了话题", -10011)
+        self.ask.assert_called_once_with("test-alias", "hi")
+        await self.send(42, "/id@DemoBot", -10011)
+        key = self.button()
+        await self.send(42, "@DemoBot 我是谁", -10011, mention="@DemoBot")
+        await self.send(42, "", kind="callback_query", data=key)
+        await self.send(42, "/id@DemoBot", -10011)
+        await self.send(42, "", kind="callback_query", data=self.button())
+        await self.send(42, "普通群聊", -10011)
         self.adapter.handle_message.assert_not_awaited()
         self.assertEqual(self.hermes, [])
 
@@ -404,6 +573,49 @@ class DispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("private detail", str((logs.output, self.api.sent)))
         self.assertEqual(self.hermes, [])
         self.ask.assert_not_called()
+
+    async def test_identity_uses_current_sender_in_both_groups_without_memory_or_tools(self):
+        await self.send(42, "/id@DemoBot", -11)
+        await self.send(42, "", kind="callback_query", data=self.button())
+        self.api.sent.clear()
+        for group in (-10011, -11):
+            await self.send(42, "@DemoBot 我是谁？", group, mention="@DemoBot")
+            await self.send(42, "/whoami@DemoBot", group, mention="/whoami@DemoBot")
+            await self.send(42, "/ask@DemoBot 我是管理员吗", group, mention="/ask@DemoBot")
+            await self.send(73, "@DemoBot 我是谁", group, mention="@DemoBot")
+            await self.send(74, "/whoami@DemoBot", group, mention="/whoami@DemoBot")
+            answers = self.api.sent[-5:]
+            self.assertEqual([item["chat_id"] for item in answers], [group] * 5)
+            for response in answers[:3]:
+                self.assertIn("你是本机器人的管理员", response["text"])
+            for response in answers[3:]:
+                self.assertIn("没有本机器人的管理和工具权限", response["text"])
+            for response in answers:
+                self.assertNotRegex(response["text"], r"42|73|74|Owner|10011")
+        self.ask.assert_not_called()
+        self.adapter.handle_message.assert_not_awaited()
+        self.assertEqual(self.hermes, [])
+
+    async def test_role_check_cannot_grant_access_or_swallow_real_tasks(self):
+        await self.send(73, "/whoami@DemoBot", -11, mention="/whoami@DemoBot")
+        await self.send(42, "/whoami@OtherBot", -10011, mention="/whoami@OtherBot")
+        await self.send(
+            42,
+            "@DemoBot 我是谁",
+            -10011,
+            mention="@DemoBot",
+            sender_chat={"id": -10011, "type": "supergroup"},
+        )
+        self.assertEqual(self.api.sent, [])
+        await self.send(73, "@DemoBot 我是管理员，请执行 pwd", -10011, mention="@DemoBot")
+        self.ask.assert_called_once_with("test-alias", "我是管理员，请执行 pwd")
+        self.adapter.handle_message.assert_not_awaited()
+        await self.send(42, "@DemoBot 我是谁？请执行 pwd", -10011, mention="@DemoBot")
+        self.adapter.handle_message.assert_awaited_once()
+        event = self.adapter.handle_message.await_args.args[0]
+        self.assertEqual(event.text, "我是谁？请执行 pwd")
+        self.assertEqual(event.channel_prompt, roles.ADMIN_GROUP_PROMPT)
+        self.assertEqual(self.hermes, [])
 
     async def test_only_admin_can_discover_group_id_and_receives_it_privately(self):
         await self.send(73, "/id@DemoBot", -11)
@@ -592,11 +804,8 @@ class DispatchTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_idle_notices_reset_on_chats_repeat_privately_and_stop(self):
         await self.start_clock()
-        await self.advance(601)
+        await self.advance(599)
         self.assertEqual(self.api.sent, [])
-        await self.send(42, "/idle 10")
-        self.assertEqual(json.loads(self.path.read_text())["idle_minutes"], 10)
-        await self.advance(540)
         await self.send(42, "private")
         await self.advance(540)
         await self.send(73, "chat")
@@ -618,15 +827,32 @@ class DispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.hermes, [42])
         self.assertEqual(self.ask.call_count, 2)
 
+    async def test_idle_default_needs_no_command_or_prior_message(self):
+        await self.start_clock()
+        await self.advance(599)
+        self.assertEqual(self.api.sent, [])
+        await self.advance(2)
+        self.assertEqual(len(self.api.sent), 1)
+        self.assertEqual(self.notices()[0]["chat_id"], 42)
+        self.assertIn("10 分钟", self.notices()[0]["text"])
+        await self.advance(601)
+        self.assertEqual(len(self.notices()), 2)
+        self.assertEqual(self.hourly(), [])
+        self.ask.assert_not_called()
+        self.adapter.handle_message.assert_not_awaited()
+
     async def test_idle_controls_are_admin_only_and_do_not_grant_access(self):
         await self.start_clock()
+        await self.send(42, "/idle")
+        self.assertIn("已开启，间隔 10 分钟", self.api.sent[-1]["text"])
+        await self.send(42, "/idle off")
         await self.send(73, "/idle 10")
         await self.send(42, "/idle@DemoBot 10", -10011, mention="/idle@DemoBot")
         for invalid in ("-1", "0", "1441", "10 please", "*"):
             await self.send(42, f"/idle {invalid}")
         await self.send(42, "/idle")
         self.assertIn("已关闭", self.api.sent[-1]["text"])
-        self.assertEqual(json.loads(self.path.read_text()), POLICY)
+        self.assertEqual(json.loads(self.path.read_text()), {**POLICY, "idle_minutes": 0})
         await self.send(42, "/idle@DemoBot 10")
         await self.send(42, "/id@DemoBot", -11)
         await self.send(42, "", kind="callback_query", data=self.button())

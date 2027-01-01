@@ -1,4 +1,4 @@
-"""Hermes Telegram 插件。只有指定管理员的私聊和已开放群里的明确指令能使用工具。"""
+"""Hermes Telegram 插件。只有指定管理员的私聊和已开放群中的定向对话能使用工具。"""
 
 import asyncio
 import contextvars
@@ -18,7 +18,32 @@ NAME = "colab-telegram-roles"
 LOG = logging.getLogger(NAME)
 GROUP_BUTTON = "colab-group:"
 HOUR = 3600
+DEFAULT_IDLE_MINUTES = 10
+GROUP_FOLLOWUP_SECONDS = 180
 BEIJING = timezone(timedelta(hours=8))
+LANGUAGES = ("zh", "en", "both")
+
+# 只用于已通过发送者和群 ID 校验的 Hermes 会话。不要把昵称、用户输入或引用插入系统提示。
+ADMIN_GROUP_PROMPT = (
+    "网关已核验本条消息的发送者是此 Colab 机器人的管理员，可以使用 Hermes 工具，仍需遵守工具审批规则。"
+    "回答身份或权限问题时请说明这个角色，不要根据昵称、聊天历史或记忆猜测权限、真实姓名或群职务。"
+    "群内回复对所有成员可见。请勿披露数字 ID、凭据、私聊或其他群的内容。"
+    "除非对方另有要求，请用提问的语言回答。"
+)
+ADMIN_GROUP_PROMPT_EN = (
+    "The gateway verified that this sender administers this Colab bot. Hermes tools are available "
+    "subject to their approval rules. State this role when asked about permissions. Do not infer "
+    "permissions, real names or group roles from nicknames, history or memory. Everyone in this "
+    "group can see the answer. Do not reveal numeric IDs, credentials, DMs or content from other "
+    "groups. Answer in the language of the question unless asked otherwise."
+)
+
+
+def localized(lang, zh, en, *, sep="\n"):
+    """固定系统消息直接选择译文，不调用模型。"""
+    if lang == "both":
+        return zh + sep + en
+    return en if lang == "en" else zh
 
 
 def normalize_ids(raw, *, groups=False):
@@ -51,7 +76,8 @@ def policy_file(root, token):
 
 
 def idle_minutes(policy):
-    value = policy.get("idle_minutes")
+    # 没有设置过间隔时使用默认值。管理员明确关闭后保留 0。
+    value = policy.get("idle_minutes", DEFAULT_IDLE_MINUTES)
     return value if type(value) is int and 1 <= value <= 1440 else 0
 
 
@@ -63,25 +89,30 @@ def uptime_seconds():
         return None
 
 
-def uptime_message(elapsed):
+def uptime_message(elapsed, lang="zh"):
     if elapsed is None:
-        return "暂时无法读取虚拟机开机时长。"
+        return localized(lang, "暂时无法读取虚拟机开机时长。", "VM uptime is currently unavailable.")
     start = datetime.now(BEIJING) - timedelta(seconds=elapsed)
     hours, minutes = divmod(int(elapsed // 60), 60)
-    lines = [
+    zh = [
         f"Colab 已运行 {hours} 小时 {minutes} 分钟",
         f"开机时间 {start:%m-%d %H:%M}（北京时间）",
+    ]
+    en = [
+        f"Colab uptime · {hours}h {minutes}m",
+        f"Started {start:%m-%d %H:%M} (Beijing time, UTC+8)",
     ]
     if hours < 24:
         end = start + timedelta(hours=24)
         left_hours, left_minutes = divmod(24 * 60 - int(elapsed // 60), 60)
-        lines.append(
-            f"按 Pro+ 24 小时估算，约剩 {left_hours} 小时 {left_minutes} 分钟，至 {end:%m-%d %H:%M}。"
-        )
+        zh.append(f"按 Pro+ 24 小时估算，约剩 {left_hours} 小时 {left_minutes} 分钟，至 {end:%m-%d %H:%M}。")
+        en.append(f"Pro+ 24-hour estimate · {left_hours}h {left_minutes}m left, until {end:%m-%d %H:%M}.")
     else:
-        lines.append("已达到 24 小时参考时长，当前机器仍在线。请及时保存工作。")
-    lines.append("实际回收时间由 Google 决定，空闲或额度不足时可能提前停止。")
-    return "\n".join(lines)
+        zh.append("已达到 24 小时参考时长，当前机器仍在线。请及时保存工作。")
+        en.append("The VM is still online after 24 hours. Please save your work.")
+    zh.append("实际回收时间由 Google 决定，空闲或额度不足时可能提前停止。")
+    en.append("Google may reclaim the VM earlier due to inactivity or low compute balance.")
+    return localized(lang, "\n".join(zh), "\n".join(en), sep="\n\n")
 
 
 def ask_ollama(model, question):
@@ -92,7 +123,10 @@ def ask_ollama(model, question):
             "messages": [
                 {
                     "role": "system",
-                    "content": "你是纯文本问答助手。没有工具，不能执行命令或读取文件。请简洁回答。",
+                    "content": (
+                        "You are a text-only assistant with no tools. You cannot run commands or read files. "
+                        "Answer briefly in the language of the question unless asked otherwise."
+                    ),
                 },
                 {"role": "user", "content": question},
             ],
@@ -112,7 +146,7 @@ def ask_ollama(model, question):
         connection.close()
     text = message.get("content")
     if message.get("tool_calls") or not isinstance(text, str) or not text.strip():
-        return "这里只支持文字问答。"
+        return ""
     return text.strip()[:3600]
 
 
@@ -146,6 +180,34 @@ def group_question(text, entities, username, *, reply_to_bot=False):
     return None
 
 
+def group_role_request(address, question):
+    """仅匹配单独询问本人角色的消息，带其他任务的请求仍交给原处理器。"""
+    if address == "/whoami":
+        return True
+    if address not in (None, "mention", "reply", "followup", "/ask", "/task"):
+        return False
+    return question.rstrip(" ?？。!！").lower() in {
+        "/whoami",
+        "我是谁",
+        "我是管理员吗",
+        "我是你的管理员吗",
+        "你还记得我是谁吗",
+        "我是不是管理员",
+        "我是不是你的管理员",
+        "who am i",
+        "am i the admin",
+        "am i an admin",
+        "am i your admin",
+        "am i the administrator",
+    }
+
+
+def group_thread(message):
+    # 普通群中回复的 message_thread_id 可能是被引用的消息 ID，不是论坛话题。
+    thread = message.message_thread_id if message.is_topic_message else None
+    return thread or (1 if message.chat.is_forum else None)
+
+
 class Router:
     def __init__(self, policy, path, application, adapter):
         ids = validate(policy["admin"], policy["users"], policy["groups"])
@@ -157,12 +219,59 @@ class Router:
         self.model = policy["model"]
         self.busy = asyncio.Lock()
         self.pending = {}
+        self.admin_until = {}
         self.application = application
         self.adapter = adapter
         self.idle_timer = None
         self.hourly_timer = None
         self.reset_idle()
         self.schedule_hourly()
+        LOG.info("Telegram idle timer configured (%d minutes)", idle_minutes(self.policy))
+
+    @property
+    def lang(self):
+        return self.policy.get("lang", "zh")
+
+    def tr(self, zh, en, *, sep="\n"):
+        return localized(self.lang, zh, en, sep=sep)
+
+    async def save_setting(self, message, **changes):
+        try:
+            self.save_policy(**changes)
+        except (OSError, ValueError):
+            await message.reply_text(
+                self.tr(
+                    "设置未保存，请检查网关权限配置。", "Could not save settings. Check the gateway permissions."
+                ),
+                parse_mode=None,
+            )
+            return False
+        return True
+
+    async def language_command(self, message, bot):
+        parts = (message.text or "").strip().lower().split()
+        if not parts or parts[0] not in ("/lang", f"/lang@{bot.username.lower()}"):
+            return False
+        if message.forward_origin or message.via_bot:
+            return True
+        valid = len(parts) == 2 and parts[1] in LANGUAGES
+        if valid and not await self.save_setting(message, lang=parts[1]):
+            return True
+        if len(parts) > 1 and not valid:
+            status = self.tr("语言选项无效，设置未更改。", "Unknown language. Settings are unchanged.")
+        elif self.lang == "both":
+            status = "系统消息中英同显。\nSystem messages use both Chinese and English."
+        else:
+            status = self.tr("系统消息使用中文。", "System messages are in English.")
+        usage = (
+            self.tr(
+                "更改会影响本机器人的私聊、所有群和定时提醒。",
+                "Changes apply to this bot’s DMs, groups and scheduled reminders.",
+            )
+            + "\n/lang zh · /lang en · /lang both"
+        )
+        await message.reply_text(f"{status}\n{usage}", parse_mode=None)
+        return True
 
     def schedule_notice(self, delay, notify):
         # 不让定时器保留本次消息上下文，也不阻止重连时旧网关被释放。
@@ -205,7 +314,9 @@ class Router:
                 return
             await self.application.bot.send_message(
                 chat_id=self.admin,
-                text=uptime_message(uptime_seconds()) + "\n发送 /uptime off 关闭每小时提醒。",
+                text=uptime_message(uptime_seconds(), self.lang)
+                + "\n"
+                + self.tr("发送 /uptime off 关闭每小时提醒。", "Send /uptime off to stop hourly reminders."),
                 parse_mode=None,
             )
         except (OSError, ValueError, TelegramError) as error:
@@ -217,20 +328,24 @@ class Router:
         parts = (message.text or "").strip().lower().split()
         if not parts or parts[0] not in ("/uptime", f"/uptime@{bot.username.lower()}"):
             return False
-        usage = "发送 /uptime on 开启每小时提醒，/uptime off 关闭。"
+        usage = self.tr(
+            "发送 /uptime on 开启每小时提醒，/uptime off 关闭。",
+            "Send /uptime on to enable hourly reminders or /uptime off to stop them.",
+        )
         if len(parts) == 2 and parts[1] in ("on", "off"):
-            try:
-                self.save_policy(hourly=parts[1] == "on")
-            except (OSError, ValueError):
-                await message.reply_text("设置未保存，请检查网关权限配置。", parse_mode=None)
+            if not await self.save_setting(message, hourly=parts[1] == "on"):
                 return True
             self.schedule_hourly()
         elif len(parts) > 1:
             await message.reply_text(usage, parse_mode=None)
             return True
-        status = "已开启" if self.hourly_timer is not None else "已关闭"
+        status = (
+            self.tr("每小时提醒已开启。", "Hourly reminders are on.")
+            if self.hourly_timer is not None
+            else self.tr("每小时提醒已关闭。", "Hourly reminders are off.")
+        )
         await message.reply_text(
-            uptime_message(uptime_seconds()) + f"\n每小时提醒{status}。{usage}", parse_mode=None
+            "\n".join([uptime_message(uptime_seconds(), self.lang), status, usage]), parse_mode=None
         )
         return True
 
@@ -258,13 +373,16 @@ class Router:
             if not self.busy.locked():
                 await self.application.bot.send_message(
                     chat_id=self.admin,
-                    text=(
+                    text=self.tr(
                         f"Colab 上的 Telegram 网关仍在运行，过去 {minutes} 分钟未收到有效聊天。"
-                        "\n发送 /idle off 关闭提醒。"
+                        "\n发送 /idle off 关闭提醒。",
+                        f"The Telegram gateway on Colab is online. No chat activity for {minutes} min."
+                        "\nSend /idle off to stop idle reminders.",
                     ),
                     disable_notification=True,
                     parse_mode=None,
                 )
+                LOG.info("Telegram idle notice sent (%d minutes)", minutes)
         except (OSError, ValueError, TelegramError) as error:
             LOG.warning("Telegram idle notice failed (%s)", type(error).__name__)
         if self.idle_timer is timer and self.application.running:
@@ -274,10 +392,18 @@ class Router:
         parts = (message.text or "").strip().lower().split()
         if not parts or parts[0] not in ("/idle", f"/idle@{bot.username.lower()}"):
             return False
-        usage = "发送 /idle 10 开启每 10 分钟的空闲提醒，/idle off 关闭。"
+        usage = self.tr(
+            "发送 /idle 10 开启每 10 分钟的空闲提醒，/idle off 关闭。",
+            "Send /idle 10 for a reminder every 10 idle minutes or /idle off to stop them.",
+        )
+        off = self.tr("空闲提醒已关闭。", "Idle reminders are off.")
         if len(parts) == 1:
             minutes = idle_minutes(self.policy)
-            status = f"空闲提醒已开启，间隔 {minutes} 分钟。" if minutes else "空闲提醒已关闭。"
+            status = (
+                self.tr(f"空闲提醒已开启，间隔 {minutes} 分钟。", f"Idle reminders are on every {minutes} min.")
+                if minutes
+                else off
+            )
             await message.reply_text(status + "\n" + usage, parse_mode=None)
             return True
         if len(parts) == 2 and parts[1] == "off":
@@ -285,20 +411,22 @@ class Router:
         elif len(parts) == 2 and re.fullmatch(r"[1-9][0-9]{0,3}", parts[1]) and int(parts[1]) <= 1440:
             minutes = int(parts[1])
         else:
-            await message.reply_text("间隔为 1 到 1440 分钟。\n" + usage, parse_mode=None)
+            error = self.tr("间隔为 1 到 1440 分钟。", "Choose an interval from 1 to 1440 minutes.")
+            await message.reply_text(error + "\n" + usage, parse_mode=None)
             return True
-        try:
-            self.save_policy(idle_minutes=minutes)
-        except (OSError, ValueError):
-            await message.reply_text("设置未保存，请检查网关权限配置。", parse_mode=None)
+        if not await self.save_setting(message, idle_minutes=minutes):
             return True
         self.reset_idle()
         text = (
-            f"连续 {minutes} 分钟没有有效聊天时，我会静默私聊你一次。"
-            f"持续空闲时每 {minutes} 分钟再发一次。收到聊天后重新计时。\n"
-            "提醒不能保证 Colab 持续在线。发送 /idle off 关闭。"
+            self.tr(
+                f"连续 {minutes} 分钟没有有效聊天时，我会静默私聊你一次。"
+                f"持续空闲时每 {minutes} 分钟再发一次。收到聊天后重新计时。\n"
+                "提醒不能保证 Colab 持续在线。发送 /idle off 关闭。",
+                f"I’ll send a silent DM every {minutes} min while idle. Chat activity resets the timer.\n"
+                "Reminders cannot guarantee Colab uptime. Send /idle off to stop them.",
+            )
             if minutes
-            else "空闲提醒已关闭。"
+            else off
         )
         await message.reply_text(text, parse_mode=None)
         return True
@@ -312,15 +440,24 @@ class Router:
         # 只有管理员私聊里最新的按钮有效。回调不能自带任意群 ID 或授权名单。
         key = GROUP_BUTTON + secrets.token_hex(12)
         self.pending[chat.id] = key
-        label = "关闭本群问答" if enabled else "开启本群问答"
-        status = "已开启" if enabled else "尚未开启"
+        label = (
+            self.tr("关闭本群问答", "Disable group Q&A", sep=" / ")
+            if enabled
+            else self.tr("开启本群问答", "Enable group Q&A", sep=" / ")
+        )
+        title = chat.title or chat.id
         await bot.send_message(
             chat_id=self.admin,
-            text=(
-                f"群「{chat.title or chat.id}」\nTelegram 群 ID  {chat.id}\n"
-                f"群问答{status}。开启后全群成员可提问，会消耗 GPU 时间。\n"
-                f"你本人 @{bot.username} 或发 /task@{bot.username} 可使用 Hermes，结果群内可见。\n"
-                f"只想文字问答时用 /ask@{bot.username} 你好。"
+            text=self.tr(
+                f"群「{title}」\nTelegram 群 ID  {chat.id}\n"
+                f"群问答{'已开启' if enabled else '尚未开启'}。开启后全群成员可提问，会消耗 GPU 时间。\n"
+                f"你本人 @{bot.username} 或回复机器人可使用 Hermes，结果群内可见。\n"
+                f"只想文字问答时用 /ask@{bot.username} 你好。",
+                f"Group · {title}\nTelegram group ID  {chat.id}\n"
+                f"Group Q&A is {'on' if enabled else 'off'}. When enabled, all members can ask questions and use GPU time.\n"
+                f"Mention @{bot.username} or reply to the bot to use Hermes. Results are visible to the group.\n"
+                f"For text only, send /ask@{bot.username} Hello.",
+                sep="\n\n",
             ),
             parse_mode=None,
             disable_web_page_preview=True,
@@ -345,35 +482,58 @@ class Router:
     async def group_callback(self, callback, bot):
         group_id = next((gid for gid, key in self.pending.items() if key == callback.data), None)
         if group_id is None:
-            await callback.answer(f"按钮已过期，请在群里重发 /id@{bot.username}", show_alert=True)
+            await callback.answer(
+                self.tr(
+                    f"按钮已过期，请在群里重发 /id@{bot.username}",
+                    f"Button expired. Send /id@{bot.username} in the group again.",
+                ),
+                show_alert=True,
+            )
             return
         enabled = group_id not in self.groups
         groups = self.groups | {group_id} if enabled else self.groups - {group_id}
         try:
             self.save_policy(groups=",".join(map(str, sorted(groups))))
         except (OSError, ValueError):
-            await callback.answer("保存失败，请用 --telegram-setup 核对权限。", show_alert=True)
+            await callback.answer(
+                self.tr(
+                    "保存失败，请用 --telegram-setup 核对权限。",
+                    "Could not save. Check access with --telegram-setup.",
+                ),
+                show_alert=True,
+            )
             return
         self.groups = groups
+        self.admin_until = {key: end for key, end in self.admin_until.items() if key[0] != group_id}
         del self.pending[group_id]
-        await callback.answer("已开启群问答" if enabled else "已关闭群问答")
-        hint = (
-            f"已开启问答。你本人可发 /task@{bot.username} 查看 GPU 型号，结果群内可见。"
+        await callback.answer(
+            self.tr("已开启群问答", "Group Q&A enabled")
             if enabled
-            else "已关闭问答和管理员群任务。"
+            else self.tr("已关闭群问答", "Group Q&A disabled")
         )
-        await callback.edit_message_text(
-            f"群 {group_id} {hint}\n要更改设置，请在群里发送 /id@{bot.username}。", parse_mode=None
+        hint = (
+            self.tr(
+                f"群 {group_id} 已开启问答。你本人可发 /task@{bot.username} 查看 GPU 型号，结果群内可见。",
+                f"Q&A enabled for group {group_id}. Try /task@{bot.username} Show the GPU model. Results are public to the group.",
+            )
+            if enabled
+            else self.tr(
+                f"群 {group_id} 已关闭问答和管理员群任务。",
+                f"Q&A and admin tasks disabled for group {group_id}.",
+            )
         )
+        change = self.tr(
+            f"要更改设置，请在群里发送 /id@{bot.username}。",
+            f"To change access, send /id@{bot.username} in the group.",
+        )
+        await callback.edit_message_text(f"{hint}\n{change}", parse_mode=None)
 
     async def group_task(self, update, task):
         """只转交管理员自己写的正文。保留原群和话题，隔离引用、附件和私聊上下文。"""
         from gateway.platforms.base import MessageEvent, MessageType
 
         message = update.message
-        thread = message.message_thread_id if message.is_topic_message else None
-        if message.chat.is_forum and not thread:
-            thread = 1
+        thread = group_thread(message)
         source = self.adapter.build_source(
             chat_id=str(message.chat.id),
             chat_type="group",
@@ -394,6 +554,7 @@ class Router:
                 platform_update_id=update.update_id,
                 timestamp=message.date,
                 reply_expected=True,
+                channel_prompt=ADMIN_GROUP_PROMPT_EN if self.lang == "en" else ADMIN_GROUP_PROMPT,
             )
         )
 
@@ -433,16 +594,27 @@ class Router:
                 await self.group_callback(callback, bot)
                 return False
             return True
-        if not message or message.sender_chat or not message.from_user or message.from_user.is_bot:
+        if not message:
+            return False
+        in_group = message.chat.type in ("group", "supergroup")
+        if in_group:
+            topic = (message.chat.id, group_thread(message))
+            # 其他人插话、转发或改为与别人对话都结束免 @ 追问。只在核验后恢复窗口。
+            previous = self.admin_until.pop(topic, 0)
+        if message.sender_chat or not message.from_user or message.from_user.is_bot:
             return False
         sender, chat = message.from_user.id, message.chat
         if chat.type == "private" and chat.id == sender == self.admin:
             if message.text or message.effective_attachment:
                 self.reset_idle()
-            return not (await self.idle_command(message, bot) or await self.uptime_command(message, bot))
+            return not (
+                await self.language_command(message, bot)
+                or await self.idle_command(message, bot)
+                or await self.uptime_command(message, bot)
+            )
         if not message.text:
             return False
-        in_group = chat.type in ("group", "supergroup")
+        role_request = False
         if in_group:
             if sender == self.admin and (
                 message.forward_origin or message.via_bot or message.is_automatic_forward
@@ -459,27 +631,55 @@ class Router:
                 bot.username,
             )
             if address is None:
-                # 单纯回复机器人只做问答，不把被引用的文字交给模型。
+                # 引用只用来判断回复对象。永远不把被引用的内容交给 Hermes。
                 reply = message.reply_to_message
-                if not (
-                    reply
-                    and reply.text
-                    and reply.chat.id == chat.id
-                    and reply.from_user
-                    and reply.from_user.id == bot.id
-                    and not message.text.startswith("/")
+                question = message.text.strip()
+                if (
+                    not question
+                    or question.startswith(("/", "!"))
+                    or any(
+                        entity.type in ("mention", "text_mention", "bot_command")
+                        for entity in message.entities or ()
+                    )
                 ):
                     return False
-                question = message.text.strip()
-            elif address in ("/idle", "/id", "/uptime") or (
-                sender != self.admin and address not in ("mention", "/ask")
+                if reply:
+                    if not (
+                        reply.chat.id == chat.id
+                        and reply.from_user
+                        and reply.from_user.id == bot.id
+                        and not reply.forward_origin
+                        and not reply.sender_chat
+                    ):
+                        return False
+                    address = "reply"
+                elif sender == self.admin and previous > time.monotonic() and "@" not in question:
+                    address = "followup"
+                else:
+                    return False
+            elif address in ("/idle", "/id", "/uptime", "/lang") or (
+                sender != self.admin and address not in ("mention", "/ask", "/whoami")
             ):
                 return False
             if chat.id not in self.groups:
                 await self.group_settings(bot, chat)
                 return False
-            if sender == self.admin and address not in (None, "/ask"):
-                if address not in ("mention", "/task"):
+            if sender == self.admin and address in ("mention", "reply", "/task"):
+                now = time.monotonic()
+                self.admin_until = {key: end for key, end in self.admin_until.items() if end > now}
+                self.admin_until[topic] = now + GROUP_FOLLOWUP_SECONDS
+            elif address == "followup":
+                # 追问本身不延长有效期，避免长期接管群里的普通聊天。
+                self.admin_until[topic] = previous
+            role_request = group_role_request(address, question)
+            admin_task = sender == self.admin and address != "/ask"
+            LOG.info(
+                "Telegram group route: entry=%s handler=%s",
+                address if address in ("mention", "reply", "followup", "/task", "/ask", "/whoami") else "command",
+                "role" if role_request else "hermes" if admin_task else "text",
+            )
+            if not role_request and admin_task:
+                if address not in ("mention", "reply", "followup", "/task"):
                     question = f"{address} {question}".rstrip()
                 if question:
                     self.reset_idle()
@@ -489,7 +689,10 @@ class Router:
                         LOG.warning("Telegram group task dispatch failed (%s)", type(error).__name__)
                         await bot.send_message(
                             chat_id=self.admin,
-                            text="无法确认群任务是否已交给 Hermes。请先检查网关日志和任务状态，避免重复执行。",
+                            text=self.tr(
+                                "无法确认群任务是否已交给 Hermes。请先检查网关日志和任务状态，避免重复执行。",
+                                "Could not confirm delivery to Hermes. Check the gateway log and task status before retrying.",
+                            ),
                             parse_mode=None,
                         )
                     return False
@@ -498,22 +701,52 @@ class Router:
         else:
             return False
         self.reset_idle()
-        if not question:
+        if role_request:
+            # 直接按当前消息的发送者作答，不让模型把“没有个人记忆”误当成“没有管理员权限”。
+            answer = (
+                self.tr(
+                    f"你是本机器人的管理员。身份已核验，可在本群 @{bot.username}、直接回复我或用 /task@{bot.username} 执行任务。"
+                    "任务结果群内可见。",
+                    f"You are the verified bot admin. Mention @{bot.username}, reply to me or use /task@{bot.username} "
+                    "to run tasks. Results are visible to the group.",
+                )
+                if sender == self.admin
+                else self.tr(
+                    "你在本群可以使用文字问答，没有本机器人的管理和工具权限。",
+                    "You have text-only access in this group. Only the bot admin can use tools or change settings.",
+                )
+            )
+        elif not question:
             if not in_group:
                 return False
-            answer = f"我在。请发送 /ask@{bot.username} 你的问题，或直接回复这条消息。"
+            answer = self.tr(
+                f"我在。请发送 /ask@{bot.username} 你的问题，或直接回复这条消息。",
+                f"Send /ask@{bot.username} followed by a question, or reply to this message.",
+            )
             if sender == self.admin:
-                answer += f"\n管理员可发 /task@{bot.username} 执行任务，结果群内可见。"
+                answer += "\n" + self.tr(
+                    f"管理员可发 /task@{bot.username} 执行任务，结果群内可见。",
+                    f"As admin, use /task@{bot.username} to run tasks. Results are visible to the group.",
+                )
         elif question.startswith(("/", "!")):
-            answer = "这里只支持文字问答。只有配置中的管理员可以调用 Hermes 工具。"
+            answer = self.tr(
+                "这里只支持文字问答。只有配置中的管理员可以调用 Hermes 工具。",
+                "Text questions only. Only the configured admin can use Hermes tools.",
+            )
         elif self.busy.locked():
-            answer = "正在回答其他问题，请稍后重试。"
+            answer = self.tr(
+                "正在回答其他问题，请稍后重试。", "I’m answering another question. Please try again shortly."
+            )
         else:
             async with self.busy:
                 try:
-                    answer = await asyncio.to_thread(ask_ollama, self.model, question)
+                    answer = await asyncio.to_thread(ask_ollama, self.model, question) or self.tr(
+                        "这里只支持文字问答。", "Only text answers are available here."
+                    )
                 except (OSError, http.client.HTTPException, ValueError):
-                    answer = "模型暂时无法回答，请稍后重试。"
+                    answer = self.tr(
+                        "模型暂时无法回答，请稍后重试。", "The model is unavailable. Please try again shortly."
+                    )
         # 生成期间管理员可能已在私聊中关闭了该群。
         if in_group and chat.id not in self.groups:
             return False
@@ -528,7 +761,11 @@ class Router:
                 raise
             await bot.send_message(
                 chat_id=self.admin,
-                text=f"已收到群 {chat.id} 的提问，但无法回复。请检查机器人发言权限、禁言和话题状态。",
+                text=self.tr(
+                    f"已收到群 {chat.id} 的提问，但无法回复。请检查机器人发言权限、禁言和话题状态。",
+                    f"I received the question in group {chat.id} but could not reply. Check posting permissions and topic status.",
+                ),
+                parse_mode=None,
             )
         return False
 

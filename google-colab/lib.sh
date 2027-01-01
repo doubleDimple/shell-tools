@@ -82,12 +82,15 @@ COLAB_BIN="${COLAB:-${HOME}/.local/bin/colab}"
 
 # 快照和本机启动器共用同一组文件。独立运行 init.sh 时允许没有管理界面。
 copy_colab_files() {
-    local src="$1" dest="$2" file
+    local src="$1" dest="$2" mode="${3:-optional}" file
     mkdir -p "$dest"
-    for file in lib.sh setup.sh init.sh code.sh remote-init.sh alloc.py \
+    for file in lib.sh setup.sh init.sh code.sh remote-init.sh alloc.py kernel_gateway.py \
                 hermes.sh hermes_colab.py hermes_drive.py telegram_roles.py menu.py bot.sh bot.py README.md; do
-        if [[ -f "$src/$file" ]]; then
+        if [[ -f "$src/$file" && ! -L "$src/$file" ]]; then
             cp "$src/$file" "$dest/$file"
+        elif [[ "$mode" == required ]]; then
+            err "安装包缺少文件 / Missing installer file: $file"
+            return 1
         fi
     done
 }

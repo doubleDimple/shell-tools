@@ -246,14 +246,69 @@ class AgentTests(unittest.TestCase):
         path = agent.telegram_roles.policy_file(self.root, settings["token"])
         agent.configure(self.root, "model", settings)
         policy = json.loads(path.read_text())
-        self.assertNotIn("idle_minutes", policy)
-        path.write_text(json.dumps({**policy, "idle_minutes": 10, "hourly": False}))
+        self.assertEqual(policy["idle_minutes"], 10)
+        path.write_text(json.dumps({**policy, "idle_minutes": 25, "hourly": False}))
         agent.configure(self.root, "new-model", settings)
-        self.assertEqual(json.loads(path.read_text())["idle_minutes"], 10)
+        self.assertEqual(json.loads(path.read_text())["idle_minutes"], 25)
         self.assertFalse(json.loads(path.read_text())["hourly"])
         agent.configure(self.root, "new-model", {**settings, "admin": "55"})
-        self.assertNotIn("idle_minutes", json.loads(path.read_text()))
+        self.assertEqual(json.loads(path.read_text())["idle_minutes"], 10)
         self.assertNotIn("hourly", json.loads(path.read_text()))
+
+    def test_telegram_language_follows_setup_and_survives_model_changes(self):
+        settings = {"token": "123:fake", "profile": "default", "admin": "42", "users": "", "groups": "-11"}
+        path = agent.telegram_roles.policy_file(self.root, settings["token"])
+        with patch.object(agent, "LANG", "en"):
+            agent.configure(self.root, "model", settings)
+        policy = json.loads(path.read_text())
+        self.assertEqual(policy["lang"], "en")
+        path.write_text(json.dumps({**policy, "lang": "both", "hourly": False}))
+        with patch.object(agent, "LANG", "zh"):
+            agent.configure(self.root, "new", settings)
+            self.assertEqual(json.loads(path.read_text())["lang"], "both")
+            agent.configure(self.root, "new", {**settings, "lang": "zh"})
+            self.assertEqual(json.loads(path.read_text())["lang"], "zh")
+            self.assertFalse(json.loads(path.read_text())["hourly"])
+            agent.configure(self.root, "new", {**settings, "lang": "en"})
+            agent.configure(self.root, "new", {**settings, "admin": "99"})
+            self.assertEqual(json.loads(path.read_text())["lang"], "zh")
+
+    def test_telegram_lang_is_saved_at_preparation_and_does_not_change_ui_language(self):
+        args = [
+            "hermes.sh", "--lang", "en", "--telegram", "--foreground",
+            "--gateway-stage", "prepare", "--telegram-lang", "both",
+        ]
+        with (
+            patch.object(sys, "platform", "linux"),
+            patch.object(sys, "argv", args),
+            patch.object(agent, "LANG", "zh"),
+            patch.dict(os.environ, {"TG_BOT_TOKEN": "123:fake", "TG_ADMIN_ID": "42"}),
+            patch.object(agent, "gpu_info", return_value=("A100", 40536)),
+            patch.object(agent, "install_hermes"),
+            patch.object(agent, "start_gateway") as start,
+            contextlib.redirect_stdout(io.StringIO()) as output,
+        ):
+            agent.main()
+            start.assert_not_called()
+            self.assertIn("Telegram system language", output.getvalue())
+            policy = json.loads((self.root / "colab-telegram/123.json").read_text())
+            self.assertEqual(policy["lang"], "both")
+            self.assertEqual(policy["admin"], "42")
+            self.assertNotIn("123:fake", output.getvalue())
+
+    def test_old_telegram_policy_gets_default_idle_but_explicit_off_survives_restarts(self):
+        settings = {"token": "123:fake", "profile": "default", "admin": "42", "users": "73", "groups": "-11"}
+        path = agent.telegram_roles.policy_file(self.root, settings["token"])
+        path.parent.mkdir()
+        old = {k: v for k, v in settings.items() if k != "token"}
+        old.update(hourly=False, model="model")
+        path.write_text(json.dumps(old))
+        agent.configure(self.root, "model", settings)
+        self.assertEqual(json.loads(path.read_text()), {**old, "idle_minutes": 10, "lang": "zh"})
+        path.write_text(json.dumps({**old, "idle_minutes": 0}))
+        for _ in range(2):
+            agent.configure(self.root, "model", settings)
+            self.assertEqual(json.loads(path.read_text()), {**old, "idle_minutes": 0, "lang": "zh"})
 
     def test_foreground_setup_and_kernel_share_only_saved_settings(self):
         args = ["hermes.sh", "--telegram", "--foreground", "--gateway-stage"]
@@ -309,11 +364,194 @@ class AgentTests(unittest.TestCase):
         periodic.assert_called_once_with(backup)
         save.assert_called_once_with(backup)
 
+    def test_background_kernel_acknowledges_verified_gateway_and_keeps_drive(self):
+        (agent.WORKSPACE / "drive" / "MyDrive").mkdir(parents=True)
+        settings = {"token": "123:private", "profile": "default", "admin": "42", "users": "", "groups": ""}
+        agent.configure(self.root, "model", settings)
+        args = ["hermes.sh", "--telegram", "--foreground", "--gateway-stage", "background", "--drive"]
+        with (
+            patch.object(sys, "platform", "linux"),
+            patch.object(sys, "argv", args),
+            patch.object(Path, "is_mount", return_value=True),
+            patch.object(agent, "start_gateway") as start,
+            patch.object(agent, "wait_in_foreground") as wait,
+            patch.object(agent, "watch_gateway") as watch,
+            contextlib.redirect_stdout(io.StringIO()) as output,
+        ):
+            start.side_effect = agent.SetupError("plugin not ready")
+            with self.assertRaisesRegex(agent.SetupError, "plugin not ready"):
+                agent.main()
+            self.assertNotIn("COLAB_GATEWAY_READY", output.getvalue())
+
+            def connected(child, backup, **kwargs):
+                self.assertTrue(kwargs["gateway"])
+                self.assertIs(child, start.return_value)
+                self.assertIsInstance(backup, agent.hermes_drive.DriveBackup)
+                self.assertIn("COLAB_GATEWAY_READY", output.getvalue())
+                # 第二个内核不能替换仍在执行的同一台机器上的网关。
+                with self.assertRaisesRegex(agent.SetupError, "已有内核"):
+                    agent.main()
+
+            start.side_effect = None
+            wait.side_effect = connected
+            agent.main()
+            self.assertEqual(start.call_count, 2)
+            start.assert_called_with("default", settings, foreground=True)
+            wait.assert_called_once()
+            watch.assert_not_called()
+            self.assertEqual(output.getvalue().count("COLAB_GATEWAY_READY"), 1)
+            self.assertNotIn("123:private", output.getvalue())
+
     def test_model_fallback(self):
         self.assertEqual(agent.recommended_model(40536), "qwen3.5:35b")
         self.assertEqual(agent.recommended_model(81200), "qwen3.5:35b")
         self.assertEqual(agent.recommended_model(23034), "qwen3.5:9b")
         self.assertEqual(agent.select_model({}, [], "small", False, "GPU"), "small")
+
+    def test_model_menu_respects_vram_and_avoids_duplicates(self):
+        preferred = ["qwen3.5:35b"]
+        with patch.object(agent, "pick", return_value=0) as pick, contextlib.redirect_stdout(io.StringIO()):
+            tag = agent.select_model(self.tags, preferred, preferred[0], True, "A100", 40536)
+            self.assertEqual(tag, preferred[0])
+            options = pick.call_args.args[2]
+            self.assertIn("当前模型", options[0])
+            self.assertEqual(sum("qwen3.5:35b" in opt for opt in options), 1)
+            self.assertTrue(any("gemma4:26b" in opt for opt in options))
+            self.assertTrue(any("devstral:24b" in opt for opt in options))
+            self.assertFalse(any("llama3.1:70b" in opt or "chat:latest" in opt for opt in options))
+            agent.select_model({}, [], "qwen3.5:9b", True, "T4", 15000)
+            small = pick.call_args.args[2]
+            self.assertTrue(any("llama3.1:8b" in opt for opt in small))
+            self.assertFalse(any("gemma4:26b" in opt or "qwen3.5:35b" in opt for opt in small))
+            self.assertIn("llama3.1:70b", agent.model_choices(81200))
+
+    def test_telegram_setup_prompts_for_model_and_respects_explicit_tag(self):
+        settings = {"token": "123:fake", "profile": "default", "admin": "42", "users": "", "groups": ""}
+        self.metadata["llama3.1:8b"] = self.metadata["qwen3.5:35b"]
+        self.tags["llama3.1:8b"] = "second-model"
+        args = ["hermes.sh", "--telegram-setup", "--foreground", "--gateway-stage", "prepare"]
+        with (
+            patch.object(sys, "platform", "linux"),
+            patch.object(sys, "argv", args),
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch.object(agent, "gpu_info", return_value=("A100", 40536)),
+            patch.object(agent, "telegram_settings", return_value=settings),
+            patch.object(agent, "install_hermes"),
+            patch.object(agent, "choose", return_value=1) as menu,
+            patch.object(agent, "start_gateway") as launch,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            agent.main()
+            self.assertEqual(self.created[0]["from"], "llama3.1:8b")
+            self.assertEqual(agent.env_values(self.root / ".env")["COLAB_BASE_MODEL"], "llama3.1:8b")
+            self.assertEqual(menu.call_count, 1)
+            with patch.object(sys, "argv", [*args, "--model", "qwen3.5:35b"]):
+                agent.main()
+            self.assertEqual(menu.call_count, 1)
+            self.assertEqual(self.created[-1]["from"], "qwen3.5:35b")
+            launch.assert_not_called()
+
+    def test_invalid_custom_model_returns_to_menu_and_cancel_aborts_preparation(self):
+        self.root.joinpath("config.yaml").write_text("model: previous\n")
+        selections = iter(("custom", "cancel"))
+
+        def select(title, description, items, lang):
+            return len(items) - 1 if next(selections) == "custom" else -1
+
+        with (
+            patch.object(sys, "platform", "linux"),
+            patch.object(sys, "argv", ["hermes.sh", "--choose-model", "--no-launch"]),
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch.object(agent, "gpu_info", return_value=("A100", 40536)),
+            patch.object(agent, "choose", side_effect=select) as menu,
+            patch("builtins.input", return_value="bad:cloud"),
+            patch.object(agent, "install_hermes") as install,
+            contextlib.redirect_stdout(io.StringIO()),
+            self.assertRaises(SystemExit) as stopped,
+        ):
+            agent.main()
+        self.assertEqual(stopped.exception.code, 130)
+        self.assertEqual(menu.call_count, 2)
+        install.assert_not_called()
+        self.assertFalse(self.created)
+        self.assertEqual((self.root / "config.yaml").read_text(), "model: previous\n")
+
+    def test_model_switch_checks_kernel_owner_and_active_tasks(self):
+        settings = {"token": "123:fake", "profile": "default", "admin": "42", "users": "", "groups": "-11"}
+        agent.configure(self.root, "original", settings, "qwen3.5:35b")
+        (self.root / "colab-telegram/123.ready").write_text("42")
+        (self.root / "colab-gateway.pid").write_text("42")
+        state = {"pid": 42, "gateway_state": "running", "active_agents": 0}
+        state_path = self.root / "gateway_state.json"
+        state_path.write_text(json.dumps(state))
+        for pid, parent, argv in (
+            (42, 41, ["hermes"]),
+            (41, 40, ["python", "/agent/hermes_colab.py", "--gateway-stage", "background", "--drive"]),
+            (40, 1, ["python", "-f", "/data/kernel-active.json"]),
+        ):
+            folder = self.root / "proc" / str(pid)
+            folder.mkdir(parents=True)
+            (folder / "stat").write_text(f"{pid} (test) S {parent} 0")
+            (folder / "cmdline").write_bytes("\0".join(argv).encode())
+        def paths(path):
+            return self.root / "proc" if path == "/proc" else Path(path)
+
+        with patch.object(agent, "Path", side_effect=paths), patch.object(agent.os, "kill") as stop:
+            target = agent.switch_target("active", settings, "auto")
+            self.assertEqual(target, (42, self.root / "proc" / "41"))
+            with self.assertRaises(agent.SetupError):
+                agent.switch_target("unrelated", settings, "auto")
+            with self.assertRaises(agent.SetupError):
+                agent.switch_target("active", settings, None)
+            state_path.write_text(json.dumps({**state, "active_agents": 1}))
+            with self.assertRaises(agent.SetupError):
+                agent.stop_for_model_switch(target, "active", settings, "auto")
+            state_path.write_text(json.dumps(state))
+            with self.assertRaises(agent.SetupError):
+                agent.stop_for_model_switch((12, target[1]), "active", settings, "auto")
+            stop.assert_not_called()
+            stop.side_effect = lambda *args: target[1].rename(self.root / "stopped")
+            agent.stop_for_model_switch(target, "active", settings, "auto")
+            stop.assert_called_once_with(42, agent.signal.SIGTERM)
+
+    def test_switch_reloads_permissions_and_stops_only_after_probe(self):
+        settings = {"token": "123:fake", "profile": "default", "admin": "42", "users": "", "groups": "-11"}
+        agent.configure(self.root, "original", settings, "qwen3.5:35b")
+        self.metadata["llama3.1:8b"] = self.metadata["qwen3.5:35b"]
+        self.tags["llama3.1:8b"] = "second-model"
+        args = [
+            "hermes.sh", "--telegram", "--choose-model", "--foreground", "--gateway-stage", "prepare",
+            "--switch-kernel", "active",
+        ]
+        events = []
+        path = self.root / "colab-telegram/123.json"
+
+        def probe(alias):
+            events.append("probe")
+            policy = json.loads(path.read_text())
+            path.write_text(json.dumps({**policy, "groups": "-11,-22"}))
+
+        with (
+            patch.object(sys, "argv", args),
+            patch.object(sys, "platform", "linux"),
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch.object(agent, "gpu_info", return_value=("A100", 40536)),
+            patch.object(agent, "install_hermes"),
+            patch.object(agent, "switch_target", return_value=(42, "parent")),
+            patch.object(agent, "stop_for_model_switch", side_effect=lambda *args: events.append("stop")),
+            patch.object(agent, "choose", side_effect=[1, -1, 1]),
+            patch.object(agent, "probe_model", side_effect=[agent.SetupError("failed")]),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            with self.assertRaises(SystemExit) as result:
+                agent.main()
+            self.assertEqual(result.exception.code, 130)
+            self.assertEqual(events, [])
+            with patch.object(agent, "probe_model", side_effect=probe):
+                agent.main()
+        self.assertEqual(events, ["probe", "stop"])
+        self.assertEqual(json.loads(path.read_text())["groups"], "-11,-22")
+        self.assertEqual(agent.env_values(self.root / ".env")["COLAB_BASE_MODEL"], "llama3.1:8b")
 
     def test_drive_restores_named_agent_before_installing_on_new_vm(self):
         mount = agent.WORKSPACE / "drive"

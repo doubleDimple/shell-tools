@@ -7,6 +7,7 @@ trap 'rm -rf "$tmp"' EXIT
 real_python=$(command -v python3)
 export REAL_PYTHON="$real_python"
 export HOME="$tmp/home" COLAB="$tmp/colab" TMPDIR="$tmp" NO_COLOR=1
+unset REQUEST_TIMEOUT
 export PATH="$tmp:$PATH"
 mkdir -p "$HOME/.ssh"
 touch "$HOME/.ssh/id_ed25519"
@@ -39,12 +40,36 @@ case "$1" in
         ;;
     ls)
         [[ "$2" == -s && "$3" == a100 && "$4" == /content/drive ]] || exit 42
-        [[ "${MOUNTED:-}" == 1 ]] || exit 1
+        [[ "${MOUNTED:-}" == 1 || -f "$TMPDIR/mounted" ]] || exit 1
         echo 'MyDrive/'
         ;;
     drivemount)
         [[ "$2" == -s && "$3" == a100 ]] || exit 40
-        [[ "${FAIL_MOUNT:-}" != 1 ]] || exit 41
+        echo "${REQUEST_TIMEOUT:-}" >>"$TMPDIR/mount-timeouts"
+        echo 'Please authorize Drive'
+        case "${MOUNT_CASE:-}" in
+            denied) echo 'Authorization failed' >&2; exit 41 ;;
+            cancelled) exit 130 ;;
+            no-drive) exit 0 ;;
+            granted-late|granted-no-drive|granted-ok)
+                echo '[colab] Credentials propagated. Resuming mount...'
+                if [[ "$MOUNT_CASE" == granted-no-drive ]]; then exit 0; fi
+                if [[ "$MOUNT_CASE" == granted-late && ! -e "$TMPDIR/lost" ]]; then
+                    touch "$TMPDIR/lost"
+                    echo 'TimeoutError' >&2
+                    exit 1
+                fi
+                ;;
+            lost|lost-once|lost-after-mount)
+                if [[ "$MOUNT_CASE" != lost-once || ! -e "$TMPDIR/lost" ]]; then
+                    touch "$TMPDIR/lost"
+                    if [[ "$MOUNT_CASE" == lost-after-mount ]]; then touch "$TMPDIR/mounted"; fi
+                    echo 'RuntimeError: Connection was lost.' >&2
+                    exit 1
+                fi
+                ;;
+        esac
+        touch "$TMPDIR/mounted"
         ;;
     upload)
         [[ "$3" == a100 ]] || exit 32
@@ -70,6 +95,22 @@ EOF
 cat > "$tmp/python3" <<'EOF'
 #!/bin/bash
 if [[ "${1##*/}" == menu.py || "$1" == - ]]; then exec "$REAL_PYTHON" "$@"; fi
+if [[ "${1##*/}" == kernel_gateway.py ]]; then
+    [[ -f "$1" && "$2 $3" == '--session a100' ]] || exit 57
+    [[ "${REQUEST_TIMEOUT:-}" == 60 ]] || exit 58
+    shift
+    echo "$*" >>"$TMPDIR/background"
+    if [[ " $* " == *' --check '* ]]; then
+        echo check >>"$TMPDIR/actions"
+        if [[ "${!#}" == --switch-model && "${KERNEL_BUSY:-0}" == 1 ]]; then
+            echo "existing-kernel"
+            exit 0
+        fi
+        exit "${KERNEL_BUSY:-0}"
+    fi
+    echo submit >>"$TMPDIR/actions"
+    exit "${SUBMIT_STATUS:-0}"
+fi
 if [[ "${1##*/}" == alloc.py ]]; then
     if [[ "$2" == attach ]]; then
         [[ "$3" == --endpoint && "$5" == --session && "$7" == --lang ]] || exit 50
@@ -128,14 +169,24 @@ check_status 0 -h
 cmp "$tmp/help" "$tmp/log"
 grep -Fxq '  colab-setup --gpu A100 --telegram-setup --drive' "$tmp/help"
 grep -Fxq '  colab-setup --session a100 --telegram --drive' "$tmp/help"
+grep -Fxq '  colab-setup --gpu A100 --telegram-setup --drive --background-execution' "$tmp/help"
+grep -Fxq '  colab-setup --session a100 --telegram-setup --drive --background-execution' "$tmp/help"
+grep -Fq '授权成功后未挂载，会在原会话重试一次' "$tmp/help"
+grep -Fxq '  colab-setup --session a100 --telegram --drive --background-execution' "$tmp/help"
+grep -Fxq '  colab-setup --session a100 --telegram --choose-model --drive --background-execution' "$tmp/help"
 grep -Fq '/idle 10' "$tmp/help"
+grep -Fq '默认连续空闲 10 分钟' "$tmp/help"
 grep -Fq '/idle off' "$tmp/help"
+grep -Fq '/lang both' "$tmp/help"
+grep -Fxq '  colab-setup --gpu A100 --telegram-setup --drive --background-execution --telegram-lang both' "$tmp/help"
 grep -Fq '/uptime off' "$tmp/help"
 grep -Fq '/uptime on' "$tmp/help"
 grep -Fq '@DemoBot 请执行 pwd' "$tmp/help"
+grep -Fxq '  /whoami@DemoBot' "$tmp/help"
 grep -Fq '/task@DemoBot' "$tmp/help"
 check_status 0 --lang en --help
 grep -Fq 'Show this guide' "$tmp/log"
+grep -Fq '/lang both' "$tmp/log"
 grep -Fxq '  colab-setup --gpu A100 --telegram-setup --foreground --drive' "$tmp/log"
 for gpu in T4 L4 A100 G4 H100; do
     session=$(printf '%s' "$gpu" | tr '[:upper:]' '[:lower:]')
@@ -155,10 +206,22 @@ check_status 2 --gpu A100 --session foo --hermes
 check_status 2 --session a100 --high-mem
 check_status 2 --gpu L4 --high-mem
 check_status 2 --telegram --no-launch
+check_status 2 --session a100 --choose-model
+check_status 2 --choose-model --model gemma4:26b --telegram
+check_status 2 --choose-model --drive-backup
 check_status 2 --foreground
 check_status 2 --connect --foreground
 check_status 2 --session a100 --foreground --hermes
 check_status 2 --telegram --foreground --no-launch
+check_status 2 --background-execution
+check_status 2 --session a100 --hermes --background-execution
+check_status 2 --telegram-setup --foreground --background-execution
+check_status 2 --telegram --no-launch --background-execution
+check_status 2 --connect --telegram --background-execution
+check_status 2 --telegram --drive-backup --background-execution
+check_status 2 --telegram-lang both --session a100
+check_status 2 --telegram-setup --telegram-lang invalid
+check_status 2 --telegram --telegram-lang
 check_status 2 --telegram-setup --no-launch
 check_status 2 --telegram-setup --drive-backup
 check_status 2 --drive --drive-backup
@@ -272,10 +335,63 @@ TG_BOT_TOKEN=123:private check_status 0 --session a100 --telegram-setup --foregr
 grep -qx -- '--lang zh --profile coder --telegram-setup --drive --foreground --gateway-stage prepare' "$tmp/prepared"
 grep -qx -- '--lang zh --telegram --foreground --gateway-stage run --profile coder --drive' "$tmp/received"
 if grep -Eq '123:private|TG_BOT_TOKEN|telegram-setup' "$tmp/kernel.py"; then exit 1; fi
+check_status 0 --session a100 --lang en --telegram-setup --telegram-lang both
+grep -qx -- '--lang en --telegram-setup --telegram-lang both' "$tmp/received"
 check_status 0 --session a100 --lang en --telegram --foreground
+grep -qx -- '--lang en --telegram --telegram-lang en --foreground --gateway-stage prepare' "$tmp/prepared"
 grep -qx -- '--lang en --telegram --foreground --gateway-stage run' "$tmp/received"
 FAIL_SSH=1 check_status 255 --session a100 --telegram --foreground
 grep -q -- 'hermes.sh --lang zh --telegram --foreground$' "$tmp/log"
+# 后台执行先查内核，SSH 只负责配置。只在准备成功后提交一次，失败不得切换成普通后台模式。
+[[ ! -e "$tmp/background" ]]
+: >"$tmp/actions"
+KERNEL_BUSY=1 check_status 1 --session a100 --telegram-setup --drive --background-execution
+grep -qx check "$tmp/actions"
+if grep -Eq '^(upload|ssh|submit|drivemount)$' "$tmp/actions"; then exit 1; fi
+AGENT_STATUS=7 check_status 7 --session a100 --telegram --background-execution
+FAIL_SSH=1 check_status 255 --session a100 --telegram --background-execution
+FAIL_UPLOAD=1 check_status 1 --session a100 --telegram --background-execution
+if grep -qx submit "$tmp/actions"; then exit 1; fi
+: >"$tmp/background"
+TG_BOT_TOKEN=123:private check_status 0 --gpu A100 --telegram-setup --profile coder --drive --background-execution
+grep -qx -- '--lang zh --profile coder --telegram-setup --drive --foreground --gateway-stage prepare' "$tmp/received"
+[[ "$(cat "$tmp/background")" == $'--session a100 --lang zh --profile coder --drive --check\n--session a100 --lang zh --profile coder --drive' ]]
+SUBMIT_STATUS=13 check_status 13 --session a100 --telegram --background-execution --lang en
+grep -qx -- '--lang en --telegram --telegram-lang en --foreground --gateway-stage prepare' "$tmp/received"
+grep -qx -- '--session a100 --lang en' "$tmp/background"
+[[ $(grep -c '^submit$' "$tmp/actions") == 2 ]]
+if grep -Eq '^(exec|allocated|stop|new)$' "$tmp/actions"; then exit 1; fi
+"$real_python" - <<'PY'
+import os, pty, subprocess
+from pathlib import Path
+root = Path(os.environ["TMPDIR"])
+master, slave = pty.openpty()
+def launch(*args, busy=False, status=0):
+    (root/"actions").write_text("")
+    result = subprocess.run(
+        ["bash", "setup.sh", "--session", "a100", *args], stdin=slave, capture_output=True, timeout=15,
+        env={**os.environ, "KERNEL_BUSY": str(int(busy)), "AGENT_STATUS": str(status), "MOUNTED": "1"},
+    )
+    assert result.returncode == status, (result.stdout, result.stderr)
+    actions = (root/"actions").read_text().splitlines()
+    assert not {"new", "allocated", "stop"}.intersection(actions)
+    if status:
+        assert "submit" not in actions
+    return (root/"received").read_text().split()
+try:
+    assert "--choose-model" in launch("--telegram-setup", "--drive", "--background-execution")
+    assert "--choose-model" in launch("--hermes")
+    assert "--choose-model" not in launch("--telegram")
+    assert "--choose-model" not in launch("--no-launch")
+    assert "--choose-model" not in launch("--telegram-setup", "--model", "gemma4:26b")
+    switch = ["--telegram", "--drive", "--background-execution", "--choose-model"]
+    args = launch(*switch, busy=True)
+    assert "--choose-model" in args and args[-2:] == ["--switch-kernel", "existing-kernel"], args
+    launch(*switch, busy=True, status=130)
+finally:
+    os.close(slave)
+    os.close(master)
+PY
 check_status 0 --drive-restore --profile coder
 grep -qx -- '--lang zh --profile coder --drive-restore' "$tmp/received"
 if grep -qx drivemount "$tmp/actions"; then exit 1; fi
@@ -286,16 +402,40 @@ import os, pty, subprocess
 from pathlib import Path
 root = Path(os.environ["TMPDIR"])
 master, slave = pty.openpty()
-for fail, mounted in ((True, False), (False, False), (False, True)):
+for case, status, attempts in [
+    ("denied", 1, 1), ("cancelled", 130, 1), ("no-drive", 1, 1),
+    ("lost-once", 0, 2), ("lost", 1, 2), ("lost-after-mount", 0, 1),
+    ("granted-late", 0, 2), ("granted-no-drive", 1, 2), ("granted-ok", 0, 1),
+    ("success", 0, 1), ("already-mounted", 0, 0),
+]:
+    for path in ("mounted", "lost", "mount-timeouts"):
+        (root / path).unlink(missing_ok=True)
     before = len((root / "actions").read_text().splitlines())
+    env = {**os.environ, "MOUNT_CASE": case, "MOUNTED": str(int(case == "already-mounted"))}
+    if case == "success":
+        env["REQUEST_TIMEOUT"] = "90"
     result = subprocess.run(["bash", "setup.sh", "--drive-backup", "--session", "a100"],
-        stdin=slave, capture_output=True,
-        env={**os.environ, "FAIL_MOUNT": str(int(fail)), "MOUNTED": str(int(mounted))}, timeout=15)
+        stdin=slave, capture_output=True, env=env, timeout=15, text=True)
     actions = (root / "actions").read_text().splitlines()[before:]
-    assert result.returncode == int(fail), (result.stdout, result.stderr)
-    expected = ["ls"] + ([] if mounted else ["drivemount"]) + ([] if fail else ["upload", "ssh"])
-    assert actions[actions.index("ls"):] == expected
-    assert "allocated" not in actions
+    assert result.returncode == status, (case, result.stdout, result.stderr)
+    assert actions.count("drivemount") == attempts, (case, actions)
+    assert actions[actions.index("ls") + 1:].count("ls") >= int(bool(attempts) and status != 130)
+    assert result.stdout.count("Please authorize Drive") == attempts
+    assert ("2 分钟内" in result.stdout) == bool(attempts)
+    if attempts:
+        assert (root / "mount-timeouts").read_text().splitlines() == [env.get("REQUEST_TIMEOUT", "60")] * attempts
+    assert not {"allocated", "new", "stop"}.intersection(actions)
+    if status:
+        assert not {"upload", "ssh"}.intersection(actions)
+    else:
+        assert actions[-2:] == ["upload", "ssh"]
+    if case == "lost":
+        assert "--session a100" in result.stderr and "Connection was lost" not in result.stderr
+    if case == "no-drive":
+        assert "授权可能已超时" in result.stderr and "--session a100" in result.stderr
+    if case.startswith("granted-"):
+        assert result.stdout.count("Credentials propagated.") == attempts
+        assert ("Google 已确认授权" in result.stdout) == (attempts == 2)
 assert (root / "received").read_text().strip() == "--lang zh --drive-backup"
 os.close(slave)
 os.close(master)
@@ -360,7 +500,7 @@ def run(keys, **settings):
 result = run(b"3\n3\n", FAIL_HIGH="1")
 assert result.returncode == 0, (result.stdout, result.stderr)
 assert (root / "attempts").read_text().splitlines() == ["High-RAM", "Standard"]
-assert (root / "received").read_text().strip() == "--lang zh --profile coder --drive"
+assert (root / "received").read_text().strip() == "--lang zh --choose-model --profile coder --drive"
 for key in (b"1\n", b"2\n"):
     (root / "sessions").write_text("")
     (root / "attempts").write_text("")

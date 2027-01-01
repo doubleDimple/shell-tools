@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -70,7 +71,8 @@ def waiting(label, interval=5):
 def pick(title, detail, names):
     index = choose(title, detail, names, LANG)
     if index < 0:
-        raise SystemExit(0)
+        # SSH 准备阶段返回 0 会让本机继续提交内核任务。
+        raise SystemExit(130)
     return index
 
 
@@ -204,7 +206,21 @@ def ensure_ollama():
     return installed_models()
 
 
-def select_model(installed, preferred, recommended, interactive, gpu):
+def model_choices(memory_mib):
+    # 仅按显存筛选下载候选。已安装的模型单独检查，下载后还要实测工具和上下文。
+    choices = [
+        ("gemma4:26b", 22000),
+        ("mistral-small3.2:24b", 22000),
+        ("devstral:24b", 22000),
+        ("llama3.1:70b", 70000),
+        ("gemma4:12b", 0),
+        ("llama3.1:8b", 0),
+        ("qwen3.5:9b", 0),
+    ]
+    return [tag for tag, minimum in choices if memory_mib >= minimum]
+
+
+def select_model(installed, preferred, recommended, interactive, gpu, memory_mib=0):
     candidates = [
         tag
         for tag in installed
@@ -228,8 +244,11 @@ def select_model(installed, preferred, recommended, interactive, gpu):
                 return tag
     if not interactive:
         return recommended
-    options = [tr(f"{name}   已安装", f"{name}   installed") for name in usable]
-    for tag in dict.fromkeys([recommended, "qwen3.5:9b"]):
+    options = []
+    for tag in usable:
+        label = tr("当前模型", "current") if preferred and tag == preferred[0] else tr("已安装", "installed")
+        options.append(f"{tag}   {label}")
+    for tag in dict.fromkeys([recommended, *model_choices(memory_mib)]):
         if tag not in installed:
             options.append(tr(f"{tag}   下载", f"{tag}   download"))
             usable.append(tag)
@@ -237,8 +256,8 @@ def select_model(installed, preferred, recommended, interactive, gpu):
     index = pick(
         tr("选择 Hermes 模型", "Hermes model"),
         tr(
-            f"{gpu} · 需要工具调用和至少 {CONTEXT} 上下文",
-            f"{gpu} · tool calling and {CONTEXT}+ context required",
+            f"{gpu} · 选择后验证工具调用和 {CONTEXT} 上下文",
+            f"{gpu} · tool calling and {CONTEXT} context will be verified",
         ),
         options,
     )
@@ -276,6 +295,42 @@ def prepare_model(tag, installed, recommended):
         if result.get("status") != "success":
             raise SetupError(tr("创建模型别名失败", "Could not create the model alias"))
     return alias
+
+
+def choose_and_verify_model(args, home, legacy, gpu, memory):
+    installed = ensure_ollama()
+    recommended = recommended_model(memory)
+    preferred = [
+        env_values(home / ".env").get("COLAB_BASE_MODEL"),
+        os.getenv("HERMES_MODEL"),
+        legacy.get("HERMES_MODEL"),
+        legacy.get("OLLAMA_MODEL"),
+        env_values(Path("/tmp/google-colab-result.env")).get("BASE_MODEL"),
+    ]
+    interactive = args.choose_model or args.choose or (args.telegram_setup and sys.stdin.isatty())
+    while True:
+        tag = args.model or select_model(installed, preferred, recommended, interactive, gpu, memory)
+        try:
+            tag = validate_tag(tag)
+            info(tr(f"[2/4] 准备并验证 {tag}", f"[2/4] Preparing and testing {tag}"))
+            alias = prepare_model(tag, installed, recommended)
+            started = time.monotonic()
+            with waiting(tr("加载模型并测试工具调用，首次加载可能较慢", "Loading model and testing tool calls")):
+                probe_model(alias)
+        except (SetupError, subprocess.CalledProcessError) as error:
+            if args.model or not interactive:
+                raise
+            info(tr(f"无法使用这个模型，请重新选择。{error}", f"Please choose another model. {error}"))
+            installed = installed_models()
+            continue
+        elapsed = time.monotonic() - started
+        info(
+            tr(
+                f"工具调用和 {CONTEXT} 上下文验证通过，加载和测试用时 {elapsed:.1f} 秒",
+                f"Tool calls and {CONTEXT} context verified. Load and test took {elapsed:.1f}s",
+            )
+        )
+        return tag, alias
 
 
 def probe_model(alias):
@@ -558,18 +613,33 @@ def save_roles(home, config, settings, alias, yaml):
         raise SetupError(f"Check symlink {path.parent}")
     path.parent.mkdir(exist_ok=True, mode=0o700)
     policy = {key: settings[key] for key in ("admin", "users", "groups", "profile")}
-    # 同一机器人重启时保留管理员在手机上设置的提醒。管理员变更后由新管理员选择是否开启。
+    # 仅沿用同一机器人、智能体和管理员的设置。保留 /idle off 写入的 0。
     previous = json.loads(read_text(path) or "{}")
-    if (
+    if not (
         isinstance(previous, dict)
         and previous.get("admin") == policy["admin"]
         and previous.get("profile") == policy["profile"]
     ):
-        if minutes := telegram_roles.idle_minutes(previous):
-            policy["idle_minutes"] = minutes
-        if previous.get("hourly") is False:
-            policy["hourly"] = False
+        previous = {}
+    minutes = policy["idle_minutes"] = telegram_roles.idle_minutes(previous)
+    if previous.get("hourly") is False:
+        policy["hourly"] = False
+    # 普通重启和换模型保留管理员在私聊中的选择。旧版配置没有 lang，沿用界面语言。
+    language = settings.get("lang", previous.get("lang", LANG))
+    policy["lang"] = language if language in telegram_roles.LANGUAGES else LANG
     write_private(path, json.dumps({**policy, "model": alias}) + "\n")
+    info(tr(
+        f"Telegram 系统消息语言为 {policy['lang']}，管理员可私聊 /lang 切换。",
+        f"Telegram system language · {policy['lang']}. As admin, DM /lang to change it.",
+    ))
+    info(
+        tr(
+            f"空闲提醒已设置为每 {minutes} 分钟静默私聊管理员，收到有效聊天后重新计时。",
+            f"Idle notices are set to DM the admin silently every {minutes} minutes without active chats.",
+        )
+        if minutes
+        else tr("空闲提醒已关闭。", "Idle notices are off.")
+    )
 
 
 def load_yaml():
@@ -671,6 +741,56 @@ def configure(home, alias, telegram, base=None):
         env.update(telegram_env(telegram))
     patch_env(home / ".env", env)
     write_private(path, yaml.safe_dump(config, allow_unicode=True, sort_keys=False))
+
+
+def switch_target(kernel_id, telegram, drive):
+    """只允许在已指定的内核上切换本脚本启动的同一个机器人。"""
+    def parent(proc):
+        return Path("/proc") / (proc / "stat").read_text().rsplit(") ", 1)[1].split()[1]
+
+    def command(proc):
+        return (proc / "cmdline").read_bytes().decode().split("\0")
+
+    try:
+        state = json.loads(read_text(ROOT / "gateway_state.json") or "{}")
+        pid = int(read_text(ROOT / "colab-gateway.pid"))
+        ready = telegram_roles.policy_file(ROOT, telegram["token"]).with_suffix(".ready")
+        if pid <= 1 or state.get("pid") != pid or read_text(ready).strip() != str(pid):
+            raise ValueError
+        supervisor = parent(Path("/proc") / str(pid))
+        argv = command(supervisor)
+        kernel = command(parent(supervisor))
+        if (
+            not any(arg.endswith("/hermes_colab.py") for arg in argv)
+            or argv[argv.index("--gateway-stage") + 1] != "background"
+            or not any(Path(arg).name == f"kernel-{kernel_id}.json" for arg in kernel)
+            or state.get("gateway_state") != "running"
+        ):
+            raise ValueError
+    except (OSError, ValueError, IndexError, AttributeError) as exc:
+        raise SetupError(tr(
+            "无法确认忙碌的内核属于这个机器人，已保留原任务。",
+            "Cannot identify the running kernel as this bot. The current job was left running.",
+        )) from exc
+    if "--drive" in argv and not drive:
+        raise SetupError(tr("当前网关正在备份，请加 --drive。", "Use --drive to retain the current backup."))
+    if state.get("active_agents") != 0:
+        raise SetupError(tr("机器人正在执行任务，请完成后再换模型。", "Wait for active bot tasks to finish."))
+    return pid, supervisor
+
+
+def stop_for_model_switch(target, kernel_id, telegram, drive):
+    if switch_target(kernel_id, telegram, drive) != target:
+        raise SetupError(tr("网关已变化，已取消切换。", "Gateway changed. Switch cancelled."))
+    pid, supervisor = target
+    info(tr("新模型已验证，正在重启 Telegram 网关。", "Model verified. Restarting the Telegram gateway."))
+    os.kill(pid, signal.SIGTERM)
+    # 原内核还需要完成最后一次 Drive 备份并释放锁。
+    for _ in range(60):
+        if not supervisor.exists():
+            return
+        time.sleep(1)
+    raise SetupError(tr("旧网关尚未退出，未重复启动。", "Previous gateway is still stopping. No new job submitted."))
 
 
 def start_gateway(profile, telegram, *, foreground=False):
@@ -822,7 +942,7 @@ def watch_gateway(backup, pid):
             os._exit(0)
 
 
-def run_gateway(profile, telegram, backup, foreground):
+def run_gateway(profile, telegram, backup, foreground, *, background_execution=False):
     # 让每个 profile 只读取自己的凭据，避免把命名智能体的 token 传给默认智能体。
     os.environ.update(TELEGRAM_ALLOW_ALL_USERS="false", GATEWAY_ALLOW_ALL_USERS="false")
     for key in telegram_env(telegram):
@@ -838,20 +958,24 @@ def run_gateway(profile, telegram, backup, foreground):
         os.environ.pop(key, None)
     gateway = start_gateway(profile, telegram, foreground=foreground)
     if foreground:
-        info(
-            tr(
-                "正在前台运行网关。Colab 仍有时长和额度限制。可另开 SSH 运行 hermes -p default gateway stop。",
-                "Gateway running in foreground. Runtime limits still apply. Use hermes -p default gateway stop over SSH.",
+        if background_execution:
+            # start_gateway 已核对本次启动的 PID、Telegram 连接及权限插件。
+            print("COLAB_GATEWAY_READY", flush=True)
+        else:
+            info(
+                tr(
+                    "正在前台运行网关。Colab 仍有时长和额度限制。可另开 SSH 运行 hermes -p default gateway stop。",
+                    "Gateway running in foreground. Runtime limits still apply. Use hermes -p default gateway stop over SSH.",
+                )
             )
-        )
         wait_in_foreground(gateway, backup, gateway=True)
     elif backup:
         watch_gateway(backup, gateway.pid)
     if not foreground:
         info(
             tr(
-                "网关已在虚拟机后台运行，可以关闭 Mac。管理员可私聊 /idle 10 开启空闲提醒。Colab 仍可能回收机器。",
-                "The gateway runs on the VM independently of your Mac. DM /idle 10 for idle notices. Colab limits still apply.",
+                "网关已在虚拟机后台运行，可以关闭 Mac。管理员可私聊 /idle 查看空闲提醒。Colab 仍可能回收机器。",
+                "The gateway runs on the VM independently of your Mac. DM /idle to check idle notices. Colab limits still apply.",
             )
         )
 
@@ -860,7 +984,9 @@ def main():
     global LANG
     parser = argparse.ArgumentParser(prog="bash hermes.sh", description="Colab · Hermes Agent + Ollama")
     parser.add_argument("--lang", choices=["zh", "en"], default="zh")
-    parser.add_argument("--model", help="Ollama 模型标签 / model tag")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--model", help="Ollama 模型标签 / model tag")
+    selection.add_argument("--choose-model", action="store_true", help="手动选择模型 / choose a model")
     parser.add_argument("--profile", help="已有的 Hermes 智能体 / existing agent")
     parser.add_argument("--choose", action="store_true", help="交互选择 / use menus")
     drive = parser.add_mutually_exclusive_group()
@@ -888,14 +1014,22 @@ def main():
     parser.add_argument(
         "--foreground", action="store_true", help="前台运行 Telegram / run Telegram in foreground"
     )
-    parser.add_argument("--gateway-stage", choices=("prepare", "run"), help=argparse.SUPPRESS)
+    parser.add_argument("--gateway-stage", choices=("prepare", "run", "background"), help=argparse.SUPPRESS)
+    parser.add_argument("--telegram-lang", choices=telegram_roles.LANGUAGES, help="Telegram 系统消息 / system messages")
+    parser.add_argument("--switch-kernel", help=argparse.SUPPRESS)
     args = parser.parse_args()
     args.telegram = args.telegram or args.telegram_setup
     LANG = args.lang
+    if args.telegram_lang and not args.telegram:
+        parser.error("use --telegram-lang with --telegram or --telegram-setup")
     if args.foreground and not args.telegram:
         parser.error("use --foreground with --telegram or --telegram-setup")
     if args.gateway_stage and not args.foreground:
         parser.error("--gateway-stage requires --foreground")
+    if args.switch_kernel and (
+        args.gateway_stage != "prepare" or args.telegram_setup or not (args.choose_model or args.model)
+    ):
+        parser.error("A kernel switch requires a saved Telegram profile and an explicit model selection")
     if not WORKSPACE.is_dir() or sys.platform != "linux":
         raise SetupError(
             tr(
@@ -905,10 +1039,10 @@ def main():
         )
     if args.model:
         validate_tag(args.model)
-    if args.choose and not sys.stdin.isatty():
-        parser.error("--choose requires a terminal")
+    if (args.choose or args.choose_model) and not sys.stdin.isatty():
+        parser.error("--choose and --choose-model require a terminal")
 
-    if args.drive in ("backup", "restore") and (args.model or args.telegram or args.no_launch):
+    if args.drive in ("backup", "restore") and (args.model or args.choose_model or args.telegram or args.no_launch):
         parser.error("use --drive-backup or --drive-restore with --profile only")
 
     mount = WORKSPACE / "drive"
@@ -918,9 +1052,19 @@ def main():
     if args.drive:
         info(tr(f"Google Drive · 智能体 {profile}", f"Google Drive · profile {profile}"))
         backup = hermes_drive.DriveBackup(mount, profile, home, load_yaml())
-    if args.gateway_stage == "run":
+    if args.gateway_stage in ("run", "background"):
         # SSH 阶段已恢复和验证模型。内核没有交互终端，只使用该智能体已保存的权限。
         telegram = telegram_settings(home, env_values(BOT_ENV), prepared=True)
+        if args.gateway_stage == "background":
+            import fcntl
+
+            # 同一台 VM 可能有多个内核。并发提交时只允许一个后台任务接管网关。
+            with (ROOT / "colab-kernel.lock").open("a") as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    raise SetupError(tr("已有内核正在运行网关。", "Another kernel is running the gateway."))
+                return run_gateway(profile, telegram, backup, True, background_execution=True)
         return run_gateway(profile, telegram, backup, True)
     if backup:
         if args.drive == "backup":
@@ -938,36 +1082,30 @@ def main():
             return
 
     legacy = env_values(BOT_ENV)
-    telegram = telegram_settings(home, legacy, args.telegram_setup) if args.telegram else {}
+    telegram = {}
+    if args.telegram:
+        telegram = telegram_settings(home, legacy, args.telegram_setup, prepared=bool(args.switch_kernel))
+    target = None
+    if args.switch_kernel:
+        target = switch_target(args.switch_kernel, telegram, args.drive)
+        info(tr(
+            "切换模型会短暂重启网关。选好前可按 q 退出，保留当前网关。",
+            "A switch briefly restarts the gateway. Press q in the menu to keep the current gateway.",
+        ))
     name, memory = gpu_info()
-    recommended = recommended_model(memory)
     gpu = f"{name} · {memory} MiB" if memory else name
     print(f"\nHermes Agent  /  {profile}  /  {gpu}")
     info(tr("[1/4] 检查 Ollama 和模型", "[1/4] Checking Ollama and models"))
-    installed = ensure_ollama()
-    preferred = [
-        env_values(home / ".env").get("COLAB_BASE_MODEL"),
-        os.getenv("HERMES_MODEL"),
-        legacy.get("HERMES_MODEL"),
-        legacy.get("OLLAMA_MODEL"),
-        env_values(Path("/tmp/google-colab-result.env")).get("BASE_MODEL"),
-    ]
-    tag = args.model or select_model(installed, preferred, recommended, args.choose, gpu)
-    info(tr(f"[2/4] 准备并验证 {tag}", f"[2/4] Preparing and testing {tag}"))
-    alias = prepare_model(tag, installed, recommended)
-    started = time.monotonic()
-    with waiting(tr("加载模型并测试工具调用，首次加载可能较慢", "Loading model and testing tool calls")):
-        probe_model(alias)
-    elapsed = time.monotonic() - started
-    info(
-        tr(
-            f"工具调用和 {CONTEXT} 上下文验证通过，加载和测试用时 {elapsed:.1f} 秒",
-            f"Tool calls and {CONTEXT} context verified. Load and test took {elapsed:.1f}s",
-        )
-    )
+    tag, alias = choose_and_verify_model(args, home, legacy, gpu, memory)
     info(tr("[3/4] 安装或复用 Hermes Agent", "[3/4] Installing or reusing Hermes Agent"))
     install_hermes()
+    if target:
+        stop_for_model_switch(target, args.switch_kernel, telegram, args.drive)
+        # 下载和验证期间管理员可能在 Telegram 中调整了群权限。
+        telegram = telegram_settings(home, {}, prepared=True)
     info(tr("[4/4] 配置本机模型和工作目录", "[4/4] Configuring the local model and workspace"))
+    if telegram and args.telegram_lang:
+        telegram["lang"] = args.telegram_lang
     configure(home, alias, telegram, tag)
     if backup:
         save_drive(backup)
