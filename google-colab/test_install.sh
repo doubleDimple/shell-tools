@@ -26,6 +26,8 @@ app="$HOME/.local/share/colab-setup/app"
 bash <install.sh
 "$cmd" --help >"$tmp/help"
 grep -Fq 'tmux attach -t colab' "$tmp/help"
+grep -Fq -- '--manager-setup' "$tmp/help"
+[[ -s "$app/telegram_manager.py" ]]
 [[ ! -e "$app/bot.env" && ! -e "$HOME/.ssh" && ! -e "$HOME/.config" ]]
 echo '# test update' >> "$source_dir/setup.sh"
 archive

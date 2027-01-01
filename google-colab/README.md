@@ -35,7 +35,41 @@ colab-setup --help
 
 如果新登录时找不到命令，可将上面的 `export` 加到 `~/.bashrc` 或 `~/.zshrc`，也可以直接使用 `~/.local/bin/colab-setup`。
 
-第一次使用时先运行 `tmux new -s colab`。进入新终端后，按需执行下面**一条**命令。
+#### 在 Telegram 私聊管理 VPS 上的 colab-setup
+
+**管理机器人在 VPS 上常驻，Colab 没有开机时也能使用。** 它只接受绑定的 Telegram 个人数字 ID 在私聊中的操作。管理机器人不需要 GPU、模型或 Drive 权限。请通过 [@BotFather](https://t.me/BotFather) 的 `/newbot` 新建一个专用机器人。与 Hermes 共用同一个令牌会导致两个进程争抢消息。
+
+先在 VPS 新建一个终端会话。
+
+```bash
+tmux new -s colab-manager
+```
+
+进入 tmux 后执行以下命令。需要中英双语菜单时加 `--telegram-lang both`，仅需英文时加 `--lang en`。
+
+```bash
+~/.local/bin/colab-setup --manager-setup
+```
+
+1. 输入管理机器人的令牌和自己的 Telegram 个人数字 ID（正数）。令牌输入时不回显。不要用群 ID 或用户名。
+2. 填写已启用 [Colab API](https://console.cloud.google.com/apis/library/colaboratory.googleapis.com) 的 Google Cloud 项目 ID。可在 [Google Cloud 项目列表](https://console.cloud.google.com/cloud-resource-manager) 查看。若此前在其他电脑上开过 A100，原项目 ID 也可在那台电脑的 `~/.config/google-colab/cloud-project` 中查看。留空且没有默认项目时，仍能查会话、余额和关机，开机前需重新绑定并填入项目。
+3. 按终端提示在浏览器中完成 Google 授权。只在 VPS 终端输入授权码。绑定不会申请机器。看到机器人用户名后，在手机上私聊该机器人发送 `/start` 或 `/menu`。
+4. 在 VPS 终端按 `Ctrl+B`，松开再按 `D`，即可断开 SSH。重新登录时用 `tmux attach -t colab-manager` 回到管理终端。
+
+| 私聊菜单 | 操作 |
+| --- | --- |
+| 选 GPU 开机 | 选择 T4、L4、A100、G4、H100，T4 和 A100 可选 High-RAM。确认后申请一次，开机后持续消耗算力。已运行同名或同型号机器时不会再申请 |
+| 运行中 | 从 Colab 查询在用的会话、硬件和内存规格，`?` 表示 VPS 尚未登记会话名 |
+| 算力余额 | 查询账号剩余计算单元、每小时用量和当前机器数 |
+| 选择关机 | 选中一台并确认，关机清空该虚拟机磁盘。请先自行确认备份，管理机器人不会自动备份 |
+
+开机和关机确认按钮仅一次有效，90 秒后失效。只使用最新一条菜单，需要时发送 `/menu`。管理机器人不会执行聊天中的命令，也不会自动重开已被回收的机器。**开机仅分配 GPU**，成功后菜单会给出使用该会话配置 Hermes 的命令。在 VPS 的另一个 tmux 终端中操作，模型选择和 Google Drive 授权仍在终端完成。
+
+管理机器人令牌和管理员 ID 保存在 VPS 当前用户的 `~/.config/google-colab/manager.json`（权限 `600`）。它们不会同步到 Colab 或 Drive。要改配置，回到管理终端按 `Ctrl+C`，再执行 `~/.local/bin/colab-setup --manager-setup`。更新脚本后用 `~/.local/bin/colab-setup --manager` 重启管理进程即可沿用配置。VPS 重启后需要重新进入 tmux 启动。没有可用系统钥匙串时可能要重新授权 Google。
+
+#### 在独立终端运行 Hermes 聊天机器人
+
+先运行 `tmux new -s colab`。进入新终端后，按需执行下面**一条**命令。已经通过管理菜单开机时用 `--session`，填写管理菜单返回的会话名。
 
 ```bash
 # 申请或复用 A100，手动选模型、设置 TG、挂载 Drive，机器人提示中英同显

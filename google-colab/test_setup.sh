@@ -95,6 +95,12 @@ EOF
 cat > "$tmp/python3" <<'EOF'
 #!/bin/bash
 if [[ "${1##*/}" == menu.py || "$1" == - ]]; then exec "$REAL_PYTHON" "$@"; fi
+if [[ "${1##*/}" == telegram_manager.py ]]; then
+    [[ -f "$1" ]] || exit 60
+    shift
+    echo "$*" >"$TMPDIR/manager"
+    exit 0
+fi
 if [[ "${1##*/}" == kernel_gateway.py ]]; then
     [[ -f "$1" && "$2 $3" == '--session a100' ]] || exit 57
     [[ "${REQUEST_TIMEOUT:-}" == 60 ]] || exit 58
@@ -178,6 +184,8 @@ grep -Fq '/idle 10' "$tmp/help"
 grep -Fq '默认连续空闲 10 分钟' "$tmp/help"
 grep -Fq '/idle off' "$tmp/help"
 grep -Fq '/lang both' "$tmp/help"
+grep -Fxq '  colab-setup --manager-setup' "$tmp/help"
+grep -Fxq '  colab-setup --manager' "$tmp/help"
 grep -Fxq '  colab-setup --gpu A100 --telegram-setup --drive --background-execution --telegram-lang both' "$tmp/help"
 grep -Fq '/uptime off' "$tmp/help"
 grep -Fq '/uptime on' "$tmp/help"
@@ -198,6 +206,19 @@ for gpu in A100 T4; do
     grep -Fxq "  colab-setup --gpu $gpu --high-mem --telegram-setup --foreground --drive" "$tmp/help"
 done
 [[ ! -e "$tmp/actions" ]]
+
+check_status 2 --manager-setup
+check_status 2 --manager --manager-setup
+check_status 2 --manager --gpu A100
+check_status 2 --manager --telegram
+check_status 2 --manager --foreground
+check_status 2 --manager --session a100
+check_status 2 --manager --drive
+[[ ! -e "$tmp/actions" ]]
+check_status 0 --manager --lang en --telegram-lang both
+grep -Fxq -- '--lang en --telegram-lang both' "$tmp/manager"
+if grep -vx 'version' "$tmp/actions"; then exit 1; fi
+rm "$tmp/actions"
 
 check_status 2 --hermes --model
 check_status 2 --hermes --gpu L100

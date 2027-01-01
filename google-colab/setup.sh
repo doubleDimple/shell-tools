@@ -32,7 +32,7 @@ if [[ -z "$DIR" || ! -f "$DIR/lib.sh" ]]; then
     DIR="${HOME}/.config/google-colab/src"
     mkdir -p "$DIR"
     BASE="https://raw.githubusercontent.com/doubleDimple/shell-tools/master/google-colab"
-    for f in lib.sh setup.sh init.sh remote-init.sh code.sh alloc.py kernel_gateway.py bot.sh hermes.sh hermes_colab.py hermes_drive.py telegram_roles.py menu.py bot.py README.md; do
+    for f in lib.sh setup.sh init.sh remote-init.sh code.sh alloc.py kernel_gateway.py telegram_manager.py bot.sh hermes.sh hermes_colab.py hermes_drive.py telegram_roles.py menu.py bot.py README.md; do
         curl -fsSL --retry 3 -o "$DIR/$f" "$BASE/$f"
     done
     chmod 755 "$DIR/setup.sh" "$DIR/init.sh" "$DIR/code.sh" "$DIR/remote-init.sh" "$DIR/alloc.py" "$DIR/bot.sh" "$DIR/hermes.sh"
@@ -63,6 +63,7 @@ NO_LAUNCH=0
 TELEGRAM=0
 TELEGRAM_SETUP=0
 TELEGRAM_LANG=""
+MANAGER=""
 FOREGROUND=0
 BACKGROUND_EXECUTION=0
 SESSION_ARG=""
@@ -84,6 +85,16 @@ colab-setup  ·  Google Colab / Hermes / Telegram
   colab-setup --help      $(localize '查看命令速查表' 'Show this guide')
   colab sessions          $(localize '查看运行中的会话' 'List running VMs')
   colab usage             $(localize '查看余额和用量' 'Check usage')
+
+VPS  ·  $(localize 'Telegram 管理菜单（独立机器人，只接受管理员私聊）' 'Telegram management menu (dedicated bot, admin DM only)')
+  $(localize '先进入 tmux，再绑定管理机器人。绑定时不开 GPU。' 'Enter tmux first, then bind a manager bot. Binding does not start a GPU.')
+  tmux new -s colab-manager
+  colab-setup --manager-setup
+  $(localize '私聊 /start 或 /menu 选 GPU、开机、查会话和余额、关机。确认后按 Ctrl+B，松开按 D。' 'DM /start or /menu to select a GPU, start, list, check usage or stop. Detach with Ctrl+B then D.')
+  $(localize '返回已有管理终端' 'Return to the running manager')
+  tmux attach -t colab-manager
+  $(localize '管理进程已退出时，使用保存的配置重新启动' 'If the manager exited, restart with saved settings')
+  colab-setup --manager
 
 VPS  ·  $(localize '在 VPS 上保持前台连接，Mac 可关机' 'Keep the client on a VPS while your Mac is off')
   $(localize '先在 VPS 上进入 tmux，再运行下一条命令。只查看已有任务时用下方的 attach。' 'Enter tmux on the VPS first, then run the next command. Use attach below to check an existing job.')
@@ -182,6 +193,8 @@ $(localize '参数（未配置快捷命令时，在脚本目录用 bash setup.sh
   --high-mem        $(localize 'T4 或 A100 申请高系统内存，显存以实际分配为准' 'High system RAM on T4 or A100')
   --session NAME    $(localize '只用已有会话，与 --gpu 二选一' 'Existing VM only. Omit --gpu.')
   --connect         $(localize '只登录已有机器，可加 --session NAME' 'SSH only, optionally specify --session NAME')
+  --manager-setup   $(localize '在 VPS 绑定并启动管理机器人，可加 --telegram-lang both' 'Bind and run a management bot on a VPS. Optionally add --telegram-lang both')
+  --manager         $(localize '在 VPS 启动已绑定的管理机器人' 'Run the saved management bot on the VPS')
   --telegram-setup  $(localize '设置管理员、用户和群并启动' 'Edit access and start Telegram')
   --telegram        $(localize '按已有权限启动机器人' 'Start Telegram with saved access')
   --telegram-lang zh|en|both
@@ -229,6 +242,9 @@ while [[ $# -gt 0 ]]; do
         --profile) PROFILE="$2"; HERMES=1; shift 2 ;;
         --telegram) TELEGRAM=1; HERMES=1; shift ;;
         --telegram-setup) TELEGRAM_SETUP=1; TELEGRAM=1; HERMES=1; shift ;;
+        --manager-setup|--manager)
+            if [[ -n "$MANAGER" ]]; then err "$(localize '只选一个管理模式' 'Choose one manager mode')"; exit 2; fi
+            MANAGER="$1"; shift ;;
         --telegram-lang)
             case "$2" in
                 zh|en|both) TELEGRAM_LANG="$2" ;;
@@ -252,7 +268,13 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-if [[ -n "$TELEGRAM_LANG" && "$TELEGRAM" == 0 ]]; then
+if [[ -n "$MANAGER" ]]; then
+    if (( GPU_SET || HIGH_MEM || INSTALL_ALL || HERMES || CONNECT || FOREGROUND || BACKGROUND_EXECUTION )) ||
+       [[ -n "$MODEL_ARG$SESSION_ARG$PROFILE" ]]; then
+        err "$(localize '管理机器人只能搭配 --lang 和 --telegram-lang。' 'Only --lang and --telegram-lang may accompany manager mode.')"
+        exit 2
+    fi
+elif [[ -n "$TELEGRAM_LANG" && "$TELEGRAM" == 0 ]]; then
     err "$(localize '--telegram-lang 需搭配 --telegram 或 --telegram-setup' \
                     'Use --telegram-lang with --telegram or --telegram-setup')"
     exit 2
@@ -986,6 +1008,26 @@ setup_menu() {
         read -r -p "$(localize '按回车返回菜单 ' 'Press Enter to return ')" _
     done
 }
+
+if [[ -n "$MANAGER" ]]; then
+    if on_gpu_vm; then
+        err "$(localize '请在 VPS 上启动管理机器人。' 'Run the manager on your VPS.')"
+        exit 2
+    fi
+    if [[ "$MANAGER" == --manager-setup && ! -t 0 ]]; then
+        err "$(localize '首次绑定需要交互终端。' 'Binding requires a terminal.')"
+        exit 2
+    fi
+    setup_proxy
+    ensure_colab_cli
+    manager_args=(--lang "$UI_LANG")
+    if [[ "$MANAGER" == --manager-setup ]]; then manager_args+=(--setup); fi
+    if [[ -n "$TELEGRAM_LANG" || "$LANG_SET" == 1 ]]; then
+        manager_args+=(--telegram-lang "${TELEGRAM_LANG:-$UI_LANG}")
+    fi
+    # 管理进程复用同一份 OAuth 会话，无桌面钥匙串的 VPS 也只需在启动时授权。
+    exec "$(colab_python)" "$DIR/telegram_manager.py" "${manager_args[@]}"
+fi
 
 if on_gpu_vm; then
     if [[ "$BACKGROUND_EXECUTION" == 1 ]]; then

@@ -28,7 +28,7 @@ t() {
             empty_input) printf 'This cannot be empty. Try again.' ;;
             colab_missing) printf 'colab was not found: %s' "$1" ;;
             colab_run_setup) printf 'Run setup.sh first. It installs Colab and signs in.' ;;
-            no_python_dist) printf 'No usable Python 3.10–3.12, and there is no prebuilt package for this system.' ;;
+            no_python_dist) printf 'No usable Python 3.12+ with venv, and there is no prebuilt package for this system.' ;;
             download_py) printf 'Downloading Python 3.12. The Python already on this machine cannot install the Colab CLI.' ;;
             bad_python_tar) printf 'The Python 3.12 archive has no python/bin/python3.' ;;
             no_python_cli) printf 'No usable Python, so the Colab CLI cannot be installed.' ;;
@@ -50,7 +50,7 @@ t() {
             empty_input) printf '不能为空，请重新输入' ;;
             colab_missing) printf '找不到 colab：%s' "$1" ;;
             colab_run_setup) printf '先运行 setup.sh，它会安装并登录' ;;
-            no_python_dist) printf '没有能用的 Python 3.10–3.12，当前系统也没有现成的安装包' ;;
+            no_python_dist) printf '没有支持 venv 的 Python 3.12 或更高版本，当前系统也没有现成的安装包' ;;
             download_py) printf '下载 Python 3.12（本机现有的 Python 装不了 Colab CLI）' ;;
             bad_python_tar) printf 'Python 3.12 压缩包里没有 python/bin/python3' ;;
             no_python_cli) printf '没有可用的 Python，装不了 Colab CLI' ;;
@@ -84,7 +84,7 @@ COLAB_BIN="${COLAB:-${HOME}/.local/bin/colab}"
 copy_colab_files() {
     local src="$1" dest="$2" mode="${3:-optional}" file
     mkdir -p "$dest"
-    for file in lib.sh setup.sh init.sh code.sh remote-init.sh alloc.py kernel_gateway.py \
+    for file in lib.sh setup.sh init.sh code.sh remote-init.sh alloc.py kernel_gateway.py telegram_manager.py \
                 hermes.sh hermes_colab.py hermes_drive.py telegram_roles.py menu.py bot.sh bot.py README.md; do
         if [[ -f "$src/$file" && ! -L "$src/$file" ]]; then
             cp "$src/$file" "$dest/$file"
@@ -173,12 +173,13 @@ colab_needs_pins() {
 }
 
 colab_python_ok() {
-    local py="$1" max=13
+    local py="$1" max=14
     [[ -x "$py" ]] || return 1
     if colab_needs_pins; then
         max=12
     fi
-    "$py" -c "import sys; v=sys.version_info[:2]; raise SystemExit(0 if (3, 10) <= v <= (3, ${max}) else 1)" \
+    # google-colab-cli 0.8.1 要求 Python 3.12+，精简版 Debian 可能还缺 ensurepip。
+    "$py" -c "import ensurepip, sys, venv; v=sys.version_info[:2]; raise SystemExit(0 if (3, 12) <= v <= (3, ${max}) else 1)" \
         >/dev/null 2>&1
 }
 
@@ -189,7 +190,7 @@ find_colab_python() {
         COLAB_PY="${HOME}/.local/share/python-3.12/bin/python3"
         return 0
     fi
-    for c in python3.12 python3.11 python3.10 python3.13 python3; do
+    for c in python3.12 python3.13 python3.14 python3; do
         path=$(command -v "$c" 2>/dev/null || true)
         if [[ -n "$path" ]] && colab_python_ok "$path"; then
             COLAB_PY="$path"
@@ -353,13 +354,17 @@ ensure_colab_login() {
     ok "$(t logged_in_ok)"
 }
 
-ensure_colab() {
+ensure_colab_cli() {
     if resolve_colab_bin && "$COLAB_BIN" version >/dev/null 2>&1; then
         ok "$(t cli_ready "$("$COLAB_BIN" version 2>/dev/null | tr -d '\r')")"
     else
         info "$(t cli_install_start)"
         install_colab_cli
     fi
+}
+
+ensure_colab() {
+    ensure_colab_cli
     ensure_colab_login
 }
 

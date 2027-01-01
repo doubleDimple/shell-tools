@@ -36,8 +36,8 @@ install_colab_setup() {
     source "$stage/src/lib.sh"
     copy_colab_files "$stage/src" "$stage/app" required
     bash "$stage/app/setup.sh" --help >"$stage/help"
-    grep -q -- '--foreground' "$stage/help" || {
-        echo '下载的版本缺少 --foreground，请稍后重试 / Downloaded version lacks --foreground. Retry later.' >&2
+    grep -q -- '--manager-setup' "$stage/help" || {
+        echo '下载的版本缺少管理菜单，请稍后重试 / No management menu in this version. Retry later.' >&2
         return 1
     }
     touch "$stage/app/.managed"
