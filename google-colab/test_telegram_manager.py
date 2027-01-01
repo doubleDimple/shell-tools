@@ -25,6 +25,7 @@ def message(text="/start", user=123):
 class MenuTests(unittest.TestCase):
     def setUp(self):
         self.backend = Mock()
+        self.backend.usage.return_value = (123.45, 0.0, 0)
         self.backend.sessions.return_value = [VM]
         self.api = Mock(return_value={"message_id": 11})
         self.manager = tm.Manager(self.api, 99, CONFIG, self.backend)
@@ -76,7 +77,7 @@ class MenuTests(unittest.TestCase):
         self.assertEqual(len(self.manager.buttons), 8)
         self.click("A100 High-RAM")
         self.backend.start.assert_not_called()
-        self.assertIn("持续消耗算力", self.api.call_args.kwargs["text"])
+        self.assertIn("个人 Colab · 余额 123.45 个计算单元", self.api.call_args.kwargs["text"])
         self.backend.start.return_value = "started"
         confirm = self.button("Confirm start")
         self.dispatch(confirm)
@@ -135,12 +136,13 @@ class MenuTests(unittest.TestCase):
         self.assertNotIn("sensitive", str(self.api.call_args_list) + output.getvalue())
         self.backend.stop.assert_not_called()
 
-    def test_missing_project_and_no_vms(self):
-        self.backend.project = ""
+    def test_gpu_choices_without_cloud_project_and_no_vms(self):
         self.backend.sessions.return_value = []
         self.dispatch(message("/help"))
         self.click("开机")
-        self.assertIn("--manager-setup", self.api.call_args.kwargs["text"])
+        self.assertIn("个人 Colab GPU", self.api.call_args.kwargs["text"])
+        self.assertNotIn("Cloud", self.api.call_args.kwargs["text"])
+        self.click("Back")
         self.click("Stop VM")
         self.assertIn("No running VMs", self.api.call_args.kwargs["text"])
         self.backend.stop.assert_not_called()
@@ -150,7 +152,8 @@ class MenuTests(unittest.TestCase):
 class ColabTests(unittest.TestCase):
     def setUp(self):
         self.state = Mock()
-        self.backend = tm.Colab(self.state, "test-project")
+        self.backend = tm.Colab(self.state)
+        self.assertFalse(self.state.use_public_api)
         self.server = SimpleNamespace(endpoint=VM.endpoint, accelerator=SimpleNamespace(value="A100"),
                                       machine_shape=SimpleNamespace(name="HIGH_RAM"))
         self.state.client.list_assignments.return_value = [self.server]
@@ -160,18 +163,18 @@ class ColabTests(unittest.TestCase):
         self.store._load_raw.return_value = {"a100": VM}
 
     def test_duplicate_and_manual_gpu_options(self):
-        with patch("telegram_manager.alloc.create", return_value=0) as create:
+        with patch("telegram_manager.alloc.create_personal", return_value=0) as create:
             self.assertEqual(self.backend.start(("A100", False)), "existing")
             with self.assertRaises(ValueError):
                 self.backend.start(("L4", True))
             create.assert_not_called()
             self.state.client.list_assignments.side_effect = [[], [self.server]]
             self.assertEqual(self.backend.start(("A100", True)), "started")
-            create.assert_called_once_with("A100", "a100", True, "test-project", "en")
+            create.assert_called_once_with("A100", "a100", True, "en")
 
     def test_no_automatic_retry_or_stop_on_error(self):
         self.state.client.list_assignments.return_value = []
-        with patch("telegram_manager.alloc.create", return_value=3) as create:
+        with patch("telegram_manager.alloc.create_personal", return_value=3) as create:
             self.assertEqual(self.backend.start(("T4", False)), "capacity")
             self.assertEqual(create.call_count, 1)
         self.state.client.unassign.assert_not_called()
@@ -199,14 +202,12 @@ class ConfigTests(unittest.TestCase):
         with (
             tempfile.TemporaryDirectory() as root,
             patch.object(tm, "CONFIG", Path(root) / "manager.json"),
-            patch.object(tm.alloc, "resolve_project", return_value="test-project"),
             patch.object(tm.getpass, "getpass", return_value=CONFIG["token"]),
-            patch("builtins.input", side_effect=["123", "", "-9", ""]),
+            patch("builtins.input", side_effect=["123", "-9"]),
             redirect_stdout(io.StringIO()) as output,
         ):
-            config, project = tm.config_for(args)
+            config = tm.config_for(args)
             self.assertEqual(config, CONFIG)
-            self.assertEqual(project, "test-project")
             tm.save_config(config)
             self.assertEqual(os.stat(tm.CONFIG).st_mode & 0o777, 0o600)
             self.assertEqual(json.loads(tm.CONFIG.read_text()), CONFIG)
@@ -214,7 +215,7 @@ class ConfigTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 tm.config_for(args)
             args.setup = False
-            self.assertEqual(tm.config_for(args)[0], config)
+            self.assertEqual(tm.config_for(args), config)
 
     def test_network_error_does_not_log_bot_token(self):
         api = tm.Telegram(CONFIG["token"])

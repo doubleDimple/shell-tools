@@ -4,6 +4,10 @@
 
 ## 快速上手
 
+**使用个人 Colab 额度**　`colab-setup` 和 Telegram 管理机器人通过官方 [Colab CLI 的会话接口](https://github.com/googlecolab/google-colab-cli/blob/main/docs/01_session_management.md) 申请 GPU，无需填写 Google Cloud 项目 ID、绑卡或开通 Cloud 结算。使用 [Google AI Ultra](https://support.google.com/googleone/answer/16286513?hl=zh-Hans) 时请登录享有权益的同一个 Google 账号。A100 等 GPU 会消耗账号内的 Colab 计算单元（CCU）。[免费层与订阅权益的限制](https://research.google.com/colaboratory/faq.html?hl=en)不同，GPU 供应随时变化。
+
+先用控制台 **6 算力用量**、Telegram **算力余额** 或 `colab usage` 核对余额、每小时消耗和运行中的机器数。Colab 返回账号总余额，无法指定只扣其中某一笔赠送额度。脚本不自动购买计算单元，也不会在申请失败时改开 Compute Engine 或 Colab Enterprise。
+
 **用手机管理 Colab**　按 [VPS 安装和 Telegram 绑定步骤](#在-vps-上安装和运行-colab-setup) 操作。关闭 Mac 后仍可使用管理菜单。
 
 **查命令**可以直接运行 `colab-setup --help` 或 `colab-setup -h`。速查表按 GPU 型号列出开机配置 Telegram、修改已有机器的权限、复用已保存权限的完整命令，也包含开启群问答、备份和关机步骤。查看帮助无需登录，不会申请机器。
@@ -57,16 +61,12 @@ colab-setup
 
 1. 在 Telegram 私聊 [@BotFather](https://t.me/BotFather)，发送 `/newbot`，按提示设置名称和用户名，保存新机器人的 Token。与 Hermes 共用令牌会导致两个进程争抢消息。
 2. 准备自己的 Telegram 个人数字 ID（正数）。不要填写群 ID 或用户名。
-3. 在 [Google Cloud 项目列表](https://console.cloud.google.com/cloud-resource-manager) 找到项目 ID，确认该项目已启用 [Colab API](https://console.cloud.google.com/apis/library/colaboratory.googleapis.com)。若此前用本脚本在 Mac 上开过 A100，也可以在 **Mac** 上执行以下命令查看原项目 ID。
-
-```bash
-cat ~/.config/google-colab/cloud-project
-```
+3. 确认你在 [Colab 网页](https://colab.research.google.com/) 使用的账号有相应的 GPU 权益。首次使用请先在网页同意服务条款。
 
 #### 第 4 步　在 VPS 绑定并启动管理机器人
 
 1. 在控制台选 **1 管理机器人 → 1 绑定并后台启动**，选择手机菜单语言（中文、English 或中文 + English）。首次启动会安装官方 Colab CLI。
-2. 依次输入管理机器人 Token（输入时隐藏）、个人数字 ID 和 Google Cloud 项目 ID。项目留空且没有默认值时，仍能查会话、余额和关机，开机前需修改绑定并填入项目。
+2. 依次输入管理机器人 Token（输入时隐藏）和个人数字 ID。若仍提示填写项目 ID，请退出旧面板，重新执行第 1 步并运行 `colab-setup`。
 3. 终端出现 Google 登录网址时，复制这次生成的完整链接，在手机或电脑的**浏览器**里打开，用有 Colab 权益的账号同意授权。
 4. 复制授权完成后网页显示的**一次性授权码**，只粘贴到 VPS 的授权码输入框，按回车。输入时不会显示字符。不要把授权码发到聊天里。
 5. 看到「管理机器人已转入后台」后，按回车返回菜单。按 `q` 逐级退出，即可断开 SSH、关闭 Mac。绑定本身不会开 GPU。
@@ -85,7 +85,7 @@ colab-setup --manager-setup --background
 
 | 私聊菜单 | 操作 |
 | --- | --- |
-| 选 GPU 开机 | 选 T4、L4、A100、G4 或 H100，再点「确认开机」。T4 和 A100 可选 High-RAM。开机后持续消耗算力。已有同名或同型号机器时不会再申请 |
+| 选 GPU 开机 | 选 T4、L4、A100、G4 或 H100，核对个人 Colab 余额，再点「确认开机」。T4 和 A100 可选 High-RAM。开机后会消耗 Colab 计算单元。已有同名或同型号机器时不会再申请 |
 | 运行中 | 从 Colab 查询在用的会话、硬件和内存规格，`?` 表示 VPS 尚未登记会话名 |
 | 算力余额 | 查询账号剩余计算单元、每小时用量和当前机器数 |
 | 选择关机 | 先核对备份，再选中一台并点「确认关机」。**关机会清空这台虚拟机的磁盘**，管理机器人不会自动备份 |
@@ -113,6 +113,7 @@ tail -n 50 ~/.config/google-colab/manager.log
 ```
 
 - **更新**　重新执行第 1 步，然后打开新控制台，选择「管理机器人 → 重启管理机器人」。若旧版仍在前台且无法通过菜单停止，可在原终端按 `Ctrl+C` 停止，再从面板启动。
+- **从旧版迁移**　新版控制台与管理机器人忽略旧的 `cloud-project` 文件、`COLAB_CLOUD_PROJECT` 和 gcloud 默认项目，无需删除原配置。底层工具 `alloc.py` 保留手动指定 `--project` 的旧版 Colab 公开接口，控制台和机器人都不会传此参数，也不会自动启用 Cloud API。
 - **改绑定**　先停止管理进程，再选「修改绑定并后台启动」。令牌和管理员 ID 保存在 `~/.config/google-colab/manager.json`（权限 `600`），不会同步到 Colab 或 Drive。
 - **VPS 重启后**　选「沿用配置后台启动」。没有可用系统钥匙串时可能需要再次授权 Google。
 
@@ -223,7 +224,7 @@ colab-setup --help
 bash google-colab/setup.sh --hermes
 ```
 
-**已有多台 GPU**，用 `--session` 指定会话。**需要开机**，用 `--gpu` 创建或复用同名同规格会话。机器开着会持续计费。开机时可用的型号见 [Colab CLI 的说明](https://github.com/googlecolab/google-colab-cli/blob/main/docs/01_session_management.md)。
+**已有多台 GPU**，用 `--session` 指定会话。**需要开机**，用 `--gpu` 创建或复用同名同规格会话。GPU 运行期间会消耗个人 Colab 计算单元。开机时可用的型号见 [Colab CLI 的说明](https://github.com/googlecolab/google-colab-cli/blob/main/docs/01_session_management.md)。
 
 ```bash
 # 在已有 a100 上运行指定模型。未安装时会下载。
@@ -442,7 +443,7 @@ colab-setup --gpu A100 --telegram-setup --drive --background-execution --telegra
 
 管理员私聊和按钮操作、获准的私聊问答、已开放群里发给机器人的问题会重置空闲计时。普通群聊、陌生私聊和其他机器人不影响计时。两类提醒只发给管理员，不调用模型。设置保存在这台虚拟机上，同一管理员重启网关后继续生效。换管理员或换机后恢复默认设置。
 
-**提醒只能证明发送时网关仍在运行。** 它不能保证 Colab 延长会话，也不能在机器被回收后发出掉线通知。关 Mac 后 GPU 仍可能计费，请用 `colab sessions` 核对状态，确认备份完成后再用 `colab stop -s a100` 释放机器。
+**提醒只能证明发送时网关仍在运行。** 它不能保证 Colab 延长会话，也不能在机器被回收后发出掉线通知。关 Mac 后 GPU 仍可能消耗计算单元，请用 `colab sessions` 核对状态，确认备份完成后再用 `colab stop -s a100` 释放机器。
 
 #### Colab 空闲回收与前台运行
 
@@ -459,8 +460,8 @@ colab-setup --session a100 --telegram --foreground --drive
 ```
 
 - 脚本在 SSH 中准备环境和读取凭据，再用 `colab exec` 启动网关并等待它退出。运行时会占用该内核，其他提交到同一内核的任务可能排队。请保留终端。直接在 SSH 里运行 `bash setup.sh --telegram --foreground` 只会占用这个 SSH 终端。
-- `--timeout 0` 只取消本地 CLI 等待输出的超时。不会模拟点击、定时调用模型或自动申请新机器。**Colab 仍会计费，也可能回收机器**。网关正常退出、额度耗尽和虚拟机被回收是不同情况。
-- 关闭本机终端后，网关可能仍在运行。另开终端运行 `colab ssh -s a100`，再用 `hermes -p default gateway stop` 停止网关，恢复内核使用。关网关不停止 GPU 计费。确认需要保留的文件已备份后，在 Mac 用 `colab stop -s a100` 释放机器。
+- `--timeout 0` 只取消本地 CLI 等待输出的超时。不会模拟点击、定时调用模型或自动申请新机器。**GPU 仍会消耗 Colab 额度，Colab 也可能回收机器**。网关正常退出、额度耗尽和虚拟机被回收是不同情况。
+- 关闭本机终端后，网关可能仍在运行。另开终端运行 `colab ssh -s a100`，再用 `hermes -p default gateway stop` 停止网关，恢复内核使用。关闭网关后，运行中的 GPU 仍会消耗计算单元。确认需要保留的文件已备份后，在 Mac 用 `colab stop -s a100` 释放机器。
 - 需要全天在线时，建议把机器人和模型放在自己常开的机器上。[Colab Enterprise](https://docs.cloud.google.com/colab/docs/idle-shutdown) 也可以在新建运行时模板时关闭空闲关机。它使用独立的运行时配置和计费方式，当前脚本面向普通 Colab。
 
 **手动使用网页笔记本时**，先在 Mac 用 `colab-setup --session a100 --telegram-setup --drive` 完成配置，在 GPU 的 SSH 中执行 `hermes -p default gateway stop` 停下原网关，退出 SSH。再在 Mac 运行 `colab url -s a100`，打开返回的链接，确认连接到同一台机器。只在自己的私有笔记本里运行这个单元，等网关连接后再关闭浏览器。未挂载网盘时去掉 `--drive`。已使用 `--background-execution` 时无需此步骤。
@@ -482,7 +483,7 @@ hermes -p default gateway status
 hermes -p default pairing list
 tail -n 40 ~/.hermes/logs/colab-gateway.log
 
-# 只停止网关，GPU 仍按时计费
+# 只停止网关，运行中的 GPU 仍消耗 Colab 额度
 hermes -p default gateway stop
 ```
 
@@ -517,9 +518,9 @@ hermes -p default gateway stop
 
 Colab 条款禁止文件托管、媒体分发，以及和交互式计算无关的 Web 服务，也禁止把 Colab 提供给第三方。付费账号同样要遵守。
 
-## 显卡、单价和适合的模型
+## 显卡、计算单元消耗和适合的模型
 
-菜单里的单价是 2026-12 的测量值，H100 大约是 2026-07 的数。Google 会改价，以 `colab usage` 显示的 Usage rate 为准。下表按 1000 个计算单元估算，也就是 Ultra 5x 一个月的额度，并且假设机器一直开着。
+表中列出每小时消耗的 Colab 计算单元，实测于 2026 年 12 月（H100 为 2026 年 7 月的估算值）。实际消耗以 `colab usage` 显示的 Usage rate 为准。按 1,000 个计算单元估算的总时长可以分多次使用，单次运行仍受 Colab 限制。
 
 | 显卡 | 参考显存 | 单元/小时 | 1000 单元大约 | 普通聊天默认模型 |
 | --- | --- | --- | --- | --- |
@@ -536,6 +537,8 @@ Qwen3 会再生成一个关掉推理的编程模型，避免思考文字混进�
 
 ### A100 开机排查
 
+如果 CLI 返回 HTTP 503，先查「运行中」或 `colab sessions`，避免重复申请。没有目标 GPU 时，可在 [Colab 网页](https://colab.research.google.com/) 用同一账号选择 A100 并连接，再回到 VPS 运行 `colab-setup`，选「会话管理」或「聊天机器人」连接[网页已开的机器](#在网页开好机器后从-mac-连接)。这个过程无需更改 Cloud 结算设置。
+
 如果标准版能开、高内存版报错，先用 `colab sessions` 查看当前会话。两种规格分别显示为 `Shape: Standard` 和 `Shape: High-RAM`。没有同名会话时，可在 Mac 上申请高内存版并启动 Hermes。
 
 ```bash
@@ -543,7 +546,7 @@ colab-setup --gpu A100 --high-mem --drive
 ```
 
 - **`NO_RUNTIMES`** 表示 Google 在这次申请中没有分配到机器。即使账号[具备申请资格](https://developers.google.com/colab/api/reference/rest/v1beta/runtimespecs/list)，依然可能超时。在交互终端输入 `1` 立即重试同一规格，`2` 每 30 秒重试，`3` 重新选择 GPU 或内存规格，`0` 退出。脚本不会自行换卡。循环中可按 Ctrl+C 停止。非交互调用收到 `NO_RUNTIMES` 时返回退出码 3。
-- **规格不符** 时先核对正在计费的机器。脚本不会在不匹配的机器上自动安装模型或挂载 Drive。直接用 `--session a100` 可连接已有会话。
+- **规格不符** 时先核对正在消耗额度的机器。脚本不会在不匹配的机器上自动安装模型或挂载 Drive。直接用 `--session a100` 可连接已有会话。
 - **`TOO_MANY_ACTIVE_RUNTIMES`** 表示运行中的会话数量达到上限。直接回车会退出。选择停止列表中所有机器会清空它们的本地磁盘，请先确认已备份。
 
 开机后，Hermes 和普通模型菜单都通过 `nvidia-smi` 读取显存。普通模型菜单无法读取时会提示，并默认按 40 GB 筛选 A100 的模型。首次使用 Colab 的账号需要在[网页](https://colab.research.google.com/)同意服务条款。
@@ -573,7 +576,7 @@ bash google-colab/setup.sh
 
 选「会话管理」时，已经有机器会先问连接、终止，还是新开。一台机器直接回车就是连接。多台时输入编号连接，直接回车退出。`k` 终止一台，`a` 全部终止，终止前会再确认一次，因为磁盘会清空。
 
-新开时先选显卡。每一项标着每小时扣掉的计算单元。A100 标准版和高内存版分开列出。机器开出来之后，再按实际显卡列模型。第一项是默认模型，直接回车就装它。
+新开时先选显卡。每一项标着预计每小时消耗的计算单元。A100 标准版和高内存版分开列出。机器开出来之后，再按实际显卡列模型。第一项是默认模型，直接回车就装它。
 
 不交互：
 
@@ -660,7 +663,7 @@ colab usage
 colab stop -s a100
 ```
 
-`chat` 和 `speedtest` 要先登录机器。`colab stop` 会停止这台机器的扣费。
+`chat` 和 `speedtest` 要先登录机器。`colab stop` 成功释放机器后，它就不再消耗计算单元。
 
 ## 限制
 

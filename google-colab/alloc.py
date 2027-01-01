@@ -1,17 +1,14 @@
 #!/usr/bin/env python3
-# 用 Colab CLI 登记已有会话，或用公开接口申请显卡。
-# operations.wait 只等待当前操作。已经以 NO_RUNTIMES 结束的申请需要重新提交。
+# 终端和管理机器人使用登录账号的普通 Colab 会话，沿用官方 colab new 的申请方式。
 import argparse
 import json
 import os
-import subprocess
 import sys
 import time
 import uuid
 from datetime import datetime
 
 API = "https://colaboratory.googleapis.com/v1beta/"
-CONFIG_PROJECT = os.path.expanduser("~/.config/google-colab/cloud-project")
 
 
 def say(text):
@@ -30,58 +27,6 @@ def early_stop_line(gpu, lang, detail, high_mem=False):
         f"[colab] Google 未能及时分配 {gpu}（{detail}）。"
         "可以稍后重试，或改选其他 GPU 或内存规格。"
     )
-
-
-def project_from_gcloud():
-    try:
-        out = subprocess.run(
-            ["gcloud", "config", "get-value", "project"],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=20,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return ""
-    value = (out.stdout or "").strip()
-    if not value or value == "(unset)":
-        return ""
-    return value
-
-
-def resolve_project(explicit):
-    for value in (explicit, os.environ.get("COLAB_CLOUD_PROJECT", ""), read_saved_project(), project_from_gcloud()):
-        value = (value or "").strip()
-        if value:
-            return value
-    return ""
-
-
-def read_saved_project():
-    try:
-        with open(CONFIG_PROJECT, encoding="utf-8") as handle:
-            return handle.read().strip()
-    except OSError:
-        return ""
-
-
-def save_project(project):
-    os.makedirs(os.path.dirname(CONFIG_PROJECT), exist_ok=True)
-    with open(CONFIG_PROJECT, "w", encoding="utf-8") as handle:
-        handle.write(project + "\n")
-    os.chmod(CONFIG_PROJECT, 0o600)
-
-
-def enable_api(project):
-    try:
-        result = subprocess.run(
-            ["gcloud", "services", "enable", "colaboratory.googleapis.com", "--project", project],
-            check=False,
-            timeout=120,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-    return result.returncode == 0
 
 
 class ApiError(Exception):
@@ -125,8 +70,8 @@ def delete_runtime(session, project, runtime_id):
             params={"allowMissing": "true"},
             timeout=30,
         )
-    except Exception as exc:
-        say(f"[colab] Could not remove runtime {runtime_id}: {exc}")
+    except Exception as exc:  # noqa: BLE001
+        say(f"[colab] Could not remove runtime {runtime_id}: {type(exc).__name__}")
         return False
     return True
 
@@ -175,7 +120,7 @@ def register_session(session_name, gpu, high_mem, connection):
     expires = connection.get("expireTime") or connection.get("expire_time") or ""
     expires_at = None
     if expires:
-        expires_at = datetime.fromisoformat(expires.replace("Z", "+00:00"))
+        expires_at = datetime.fromisoformat(expires)
     # colab ssh / stop 认的是旧接口列出的 endpoint。公开接口创建后，用同一个地址对上那条记录。
     endpoint = tunnel_endpoint(url)
     if not endpoint or not url or not connection.get("token"):
@@ -203,7 +148,7 @@ def tunnel_endpoint(url):
     for _ in range(8):
         try:
             assignments = state.client._list_assignments_tunnel()
-        except Exception:
+        except Exception:  # noqa: BLE001
             assignments = []
         for assignment in assignments:
             proxy = assignment.runtime_proxy_info
@@ -213,7 +158,7 @@ def tunnel_endpoint(url):
     return ""
 
 
-def attach(endpoint, name, lang):
+def attach(endpoint, name, lang, *, created=False):
     """Register one listed runtime locally. Never allocate or delete a VM."""
 
     def fail(zh, en):
@@ -226,11 +171,15 @@ def attach(endpoint, name, lang):
         from colab_cli.common import state
         from colab_cli.state import SessionState
 
-        # 使用与 colab sessions 相同的 API。按完整地址匹配，不能按显示顺序或卡型猜测。
-        mode = os.environ.get("COLAB_CLI_PUBLIC_API", "").strip().lower()
-        if mode:
-            state.use_public_api = mode in ("1", "true", "yes", "on")
-        assignment = next((a for a in state.client.list_assignments() if a.endpoint == endpoint), None)
+        # 与 colab new 使用相同的个人会话接口。新机器可能要稍后才会出现在列表里。
+        state.use_public_api = False
+        for attempt in range(8 if created else 1):
+            if attempt:
+                time.sleep(2)
+            active = state.client.list_assignments()
+            assignment = next((a for a in active if a.endpoint == endpoint), None)
+            if assignment is not None:
+                break
         if assignment is None:
             return fail(
                 "所选机器已不在当前账号的会话列表中，请重新选择。",
@@ -263,7 +212,11 @@ def attach(endpoint, name, lang):
                     return fail("本机会话文件格式异常，已保留原文件。", "Invalid session file. No changes made.")
             if name in sessions and sessions[name].endpoint == endpoint:
                 return 0
-            if name in sessions or any(s.endpoint == endpoint for s in sessions.values()):
+            # 旧机器回收后，常驻管理机器人可能仍有一条同名本机记录。
+            occupied = name in sessions and (
+                not created or any(a.endpoint == sessions[name].endpoint for a in active)
+            )
+            if occupied or any(s.endpoint == endpoint for s in sessions.values()):
                 return fail(
                     "本机会话列表已变化，请用 colab sessions 核对后重试。",
                     "The local session list changed. Check colab sessions and retry.",
@@ -279,42 +232,60 @@ def attach(endpoint, name, lang):
         )
 
 
-def explain_setup(project, lang):
-    if lang == "en":
-        say("[colab] T4 is the only GPU the old allocation interface can open.")
-        say("[colab] L4, A100, G4 and H100 use the Colab public API, which needs a Google Cloud project.")
-        if project:
-            say("[colab] Enable it once, then run this again:")
-            say(f"  gcloud services enable colaboratory.googleapis.com --project {project}")
-            say(f"  https://console.developers.google.com/apis/api/colaboratory.googleapis.com/overview?project={project}")
-        else:
-            say("[colab] Set the project, enable the API, then run this again:")
-            say("  gcloud config set project YOUR_PROJECT")
-            say("  gcloud services enable colaboratory.googleapis.com")
-            say("  Or export COLAB_CLOUD_PROJECT=YOUR_PROJECT")
-    else:
-        say("[colab] 旧的申请接口只能开出 T4。L4、A100、G4、H100 要走 Colab 公开接口。")
-        say("[colab] 公开接口用本机已有的 colab 登录，另外需要一个 Google Cloud 项目。")
-        if project:
-            say("[colab] 先执行下面这一条，再重新运行本脚本：")
-            say(f"  gcloud services enable colaboratory.googleapis.com --project {project}")
-            say(f"  https://console.developers.google.com/apis/api/colaboratory.googleapis.com/overview?project={project}")
-        else:
-            say("[colab] 先指定项目并打开接口，再重新运行本脚本：")
-            say("  gcloud config set project 你的项目")
-            say("  gcloud services enable colaboratory.googleapis.com")
-            say("  也可以 export COLAB_CLOUD_PROJECT=你的项目")
+def create_personal(gpu, session_name, high_mem, lang):
+    """Use the signed-in Colab CLI client. Never switch to a Cloud project on errors."""
+    from colab_cli.client import ColabRequestError, TooManyAssignmentsError
+    from colab_cli.commands.session import resolve_runtime_options
+    from colab_cli.common import state
+    from colab_cli.utils import get_status_code
+
+    state.use_public_api = False
+    variant, accelerator, shape = resolve_runtime_options(gpu=gpu, high_mem=high_mem)
+    say(f"[colab] Creating session '{session_name}' · Colab {gpu}")
+    try:
+        result = state.client.assign(uuid.uuid4(), variant=variant, accelerator=accelerator, shape=shape)
+    except TooManyAssignmentsError:
+        say("[colab] Check Colab sessions, compute units and availability." if lang == "en" else
+            "[colab] Colab 暂时拒绝申请，请检查已有会话、计算单元和显卡余量。")
+        return 1
+    except ColabRequestError as exc:
+        code = get_status_code(exc)
+        if code in (502, 503, 504):
+            say(early_stop_line(gpu, lang, f"HTTP {code}", high_mem))
+            say("[colab] Check active sessions first. You can also connect to a GPU started at https://colab.research.google.com/"
+                if lang == "en" else
+                "[colab] 先查运行中的会话。也可在 https://colab.research.google.com/ 选卡，再从控制台连接已有机器。")
+            return 3
+        say(f"[colab] Colab declined the request (HTTP {code}). Check your account and GPU access."
+            if lang == "en" else f"[colab] Colab 拒绝了申请（HTTP {code}），请核对账号和 GPU 使用权限。")
+        return 1
+    except Exception:  # noqa: BLE001
+        # 超时等情况下服务端可能已经分配机器。不要重发请求或打印含令牌的异常。
+        say("[colab] Allocation unconfirmed. Check colab sessions before retrying." if lang == "en" else
+            "[colab] 未确认开机结果，请用 colab sessions 核对后再试。")
+        return 1
+
+    # 只登记服务端返回的准确地址。规格、连接信息以实际分配为准。
+    if attach(result.endpoint, session_name, lang, created=True):
+        say("[colab] Colab may have started a VM. Check colab sessions." if lang == "en" else
+            "[colab] Colab 可能已分配机器，请先用 colab sessions 检查。")
+        return 1
+    say("[colab] Session READY.")
+    return 0
 
 
-def create(gpu, session_name, high_mem, project, lang):
+def create_public(gpu, session_name, high_mem, project, lang):
+    """Legacy low-level alloc.py --project only. No implicit project lookup or API activation."""
     from colab_cli.common import state
 
     session = state.client.session
     runtime_id = "gc-" + uuid.uuid4().hex[:12]
     requested_shape = shape_for(gpu, high_mem)
 
-    def submit():
-        return call(
+    say(f"[colab] Creating session '{session_name}'...")
+    operation = None
+    try:
+        operation = call(
             session,
             project,
             "POST",
@@ -324,26 +295,6 @@ def create(gpu, session_name, high_mem, project, lang):
             timeout=60,
         )
 
-    say(f"[colab] Creating session '{session_name}'...")
-    operation = None
-    try:
-        try:
-            operation = submit()
-        except ApiError as exc:
-            disabled = (
-                exc.reason in ("SERVICE_DISABLED", "SERVICE_NOT_ENABLED")
-                or "has not been used" in str(exc)
-                or "Enable it by visiting" in str(exc)
-            )
-            if exc.status == 403 and disabled:
-                if not enable_api(project):
-                    explain_setup(project, lang)
-                    return 2
-                time.sleep(3)
-                operation = submit()
-            else:
-                raise
-        save_project(project)
         operation = wait_until_done(session, project, operation)
         if "error" in operation:
             reasons, message = operation_reasons(operation)
@@ -375,11 +326,11 @@ def create(gpu, session_name, high_mem, project, lang):
             detail = f"HTTP {exc.status} {exc.reason}".strip()
             say(early_stop_line(gpu, lang, detail, high_mem))
             return 3
-        say(f"[colab] Allocation failed for {gpu}: HTTP {exc.status} {exc.reason} {exc}")
+        say(f"[colab] Allocation failed for {gpu}: HTTP {exc.status} {exc.reason}")
         return 1
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         delete_runtime(session, project, runtime_id)
-        say(f"[colab] Allocation failed for {gpu}: {exc}")
+        say(f"[colab] Allocation failed for {gpu}: {type(exc).__name__}")
         return 1
 
 
@@ -387,31 +338,24 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("command", choices=("new", "specs", "attach"))
     parser.add_argument("--endpoint", default="")
-    parser.add_argument("--gpu", default="T4")
+    parser.add_argument("--gpu", type=str.upper, choices=("T4", "L4", "A100", "G4", "H100"), default="T4")
     parser.add_argument("--session", default="")
     parser.add_argument("--high-mem", action="store_true")
-    parser.add_argument("--project", default="")
+    parser.add_argument("--project", help="Explicitly use a project for the optional Colab public API only")
     parser.add_argument("--lang", default=os.environ.get("UI_LANG", "zh"))
     args = parser.parse_args()
     if args.command == "attach":
         return attach(args.endpoint, args.session, args.lang)
-    project = resolve_project(args.project)
-    if not project:
-        explain_setup("", args.lang)
-        return 2
     if args.command == "specs":
+        if not args.project:
+            parser.error("specs requires --project for the Colab public API")
         from colab_cli.common import state
 
         try:
-            data = call(state.client.session, project, "GET", "runtimespecs", timeout=40)
+            data = call(state.client.session, args.project, "GET", "runtimespecs", timeout=40)
         except ApiError as exc:
-            if exc.status == 403 and enable_api(project):
-                time.sleep(3)
-                data = call(state.client.session, project, "GET", "runtimespecs", timeout=40)
-            else:
-                explain_setup(project, args.lang)
-                return 2
-        save_project(project)
+            say(f"[colab] Colab specs unavailable: HTTP {exc.status} {exc.reason}")
+            return 2
         for spec in data.get("runtimeSpecs") or []:
             key = spec.get("key") or {}
             mark = "yes" if spec.get("eligible") else "no"
@@ -420,7 +364,9 @@ def main():
     if not args.session:
         say("[colab] Missing session name.")
         return 1
-    return create(args.gpu.upper(), args.session, args.high_mem, project, args.lang)
+    if args.project:
+        return create_public(args.gpu, args.session, args.high_mem, args.project, args.lang)
+    return create_personal(args.gpu, args.session, args.high_mem, args.lang)
 
 
 if __name__ == "__main__":

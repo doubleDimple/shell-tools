@@ -100,6 +100,6 @@ bash <(curl -fsSL https://raw.githubusercontent.com/doubleDimple/shell-tools/mas
 | 只连接已有的 a100 并启用备份 | `bash google-colab/setup.sh --session a100 --drive` |
 | 在已有 a100 上设置 Telegram 权限并启动 | `bash google-colab/setup.sh --session a100 --telegram-setup` |
 
-`--drive` 会启用 Hermes。首次挂载 Google Drive 时按提示授权，挂载后虚拟机里的程序可访问网盘文件。退出 SSH 后机器仍会计费，单价以 `colab usage` 为准。
+`--drive` 会启用 Hermes。首次挂载 Google Drive 时按提示授权，挂载后虚拟机里的程序可访问网盘文件。控制台和管理机器人使用个人 Colab 账号的计算单元，无需填写 Google Cloud 项目 ID。退出 SSH 后 GPU 仍可能消耗额度，实际消耗以 `colab usage` 为准。
 
 查看 [Mac 快捷命令、各型号开机与换机、GPU 内直接运行](./google-colab/README.md#快速上手) 和 [Google Drive 备份与恢复](./google-colab/README.md#用-google-drive-备份和恢复-hermes)。

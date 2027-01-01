@@ -12,6 +12,9 @@
 #   bash setup.sh --gpu A100 --high-mem --drive
 set -euo pipefail
 
+# 统一通过官方 CLI 的个人 Colab 会话接口操作。重试由下方菜单控制。
+export COLAB_CLI_PUBLIC_API=0 COLAB_CLI_ASSIGN_RETRIES=0
+
 ensure_proxy() {
     if nc -z -G 1 127.0.0.1 7897 >/dev/null 2>&1; then
         export http_proxy=http://127.0.0.1:7897 https_proxy=http://127.0.0.1:7897
@@ -93,7 +96,7 @@ colab-setup  ·  Google Colab / Hermes / Telegram
   colab usage             $(localize '查看余额和用量' 'Check usage')
 
 VPS  ·  $(localize 'Telegram 管理菜单（独立机器人，只接受管理员私聊）' 'Telegram management menu (dedicated bot, admin DM only)')
-  $(localize '首次绑定，按提示授权后自动转到后台。绑定时不开 GPU。' 'Bind once and continue in the background after sign-in. Binding does not start a GPU.')
+  $(localize '使用个人 Colab 额度，无需 Cloud 项目。绑定时不开 GPU，授权后自动转到后台。' 'Uses personal Colab allowance. No Cloud project required. Binding starts the manager in the background without starting a GPU.')
   colab-setup --manager-setup --background
   $(localize '私聊 /start 或 /menu 选 GPU、开机、查会话和余额、关机。' 'DM /start or /menu to select a GPU, start, list, check usage or stop.')
   $(localize '查看管理进程、停止管理进程、使用已保存的配置启动（按需执行一条）' 'Check, stop, or start the manager with saved settings. Run one as needed.')
@@ -130,7 +133,7 @@ Telegram  ·  $(localize '管理员私聊提醒（所有运行模式）' 'Admin 
   $(localize '默认连续空闲 10 分钟就静默私聊管理员，收到有效聊天后重新计时。/idle 查看，/idle off 关闭，/idle 10 恢复。提醒不保证保活。' 'By default the admin gets a silent DM every 10 idle minutes. Chats reset the timer. Use /idle to check, /idle off to stop or /idle 10 to resume. Notices do not guarantee uptime.')
 
 Telegram  ·  $(localize '前台运行 + Google Drive 自动备份' 'Foreground + Google Drive backup')
-  $(localize '在 Mac 或 VPS 上按需只执行一条。GPU 开机后持续计费，前台运行仍有时长限制。' 'Run one command on your Mac or VPS. Billing and runtime limits apply.')
+  $(localize '在 Mac 或 VPS 上按需只执行一条。GPU 会消耗个人 Colab 额度，前台运行仍有时长限制。' 'Run one command on your Mac or VPS. Uses personal Colab compute units. Runtime limits apply.')
 
 1  $(localize '开机或复用同规格 GPU，配置机器人' 'Start or reuse a GPU and set up Telegram')
 EOF
@@ -173,7 +176,7 @@ EOF
   $(localize '手动备份' 'Back up     ')    colab-setup --session a100 --drive-backup
   $(localize '恢复文件' 'Restore     ')    colab-setup --session a100 --drive-restore
   $(localize '释放机器' 'Delete VM   ')    colab stop -s a100
-  $(localize '停止网关后 GPU 仍会计费。释放机器会清空虚拟机磁盘，请先备份。' 'Stopping the gateway leaves billing active. Back up before deleting the VM.')
+  $(localize '停止网关后 GPU 仍会消耗 Colab 额度。释放机器会清空虚拟机磁盘，请先备份。' 'The running GPU still uses Colab units after the gateway stops. Back up before deleting the VM.')
 
 6  $(localize 'Hermes 和模型' 'Hermes and models')
   $(localize '交互安装和 --telegram-setup 会出现模型菜单。可选择已安装的模型、下载新模型或输入 Ollama 标签。' 'Interactive installs and --telegram-setup show installed models, downloads and a custom tag option.')
@@ -455,8 +458,8 @@ choose_gpu() {
     unit=$(localize '单元/小时' 'units/hour')
     description=$(localize '高内存指系统 RAM，A100 的 40/80 GB 显存以实测为准。' \
                            'High-RAM means system RAM. Check A100 VRAM on the VM.')
-    description+=$'\n'"$(localize '空闲也计费。费用为估算值，以 colab usage 为准。' \
-                                   'Idle time is billed. Check colab usage for live rates.')"
+    description+=$'\n'"$(localize '个人 Colab · 空闲也可能消耗计算单元。实际消耗见 colab usage。' \
+                                   'Personal Colab · Idle GPUs can use compute units. See colab usage.')"
     sel=$(wizard_choose "$(localize '选择 GPU' 'Choose a GPU')" "$description" \
         "T4       16 GB     1.32 $unit" \
         "L4       24 GB     2.73 $unit" \
@@ -781,8 +784,8 @@ run_gateway_in_kernel() {
     local args=(--lang "$UI_LANG" --telegram --foreground --gateway-stage run)
     if [[ -n "$PROFILE" ]]; then args+=(--profile "$PROFILE"); fi
     if [[ "$DRIVE" == --drive ]]; then args+=(--drive); fi
-    warn "$(localize '前台网关会占用 Colab 内核，GPU 持续计费。另开 SSH 运行 hermes -p default gateway stop 可停止网关。' \
-                     'The gateway occupies the Colab kernel. Billing continues. Use hermes -p default gateway stop over SSH.')"
+    warn "$(localize '前台网关会占用 Colab 内核，GPU 仍消耗计算单元。另开 SSH 运行 hermes -p default gateway stop 可停止网关。' \
+                     'The gateway occupies the Colab kernel. Colab compute unit usage continues. Use hermes -p default gateway stop over SSH.')"
     # --timeout 0 只取消本机 CLI 的输出等待超时。离开终端不保证远端任务已停止。
     python3 - "${args[@]}" <<'PY' | "$COLAB_BIN" exec -s "$SESSION" --timeout 0
 import sys
@@ -950,7 +953,7 @@ chat_menu() {
         *) return 1 ;;
     esac
     mode=$(wizard_choose "$(localize '聊天机器人运行方式' 'Chat bot run mode')" \
-        "$(localize 'GPU 持续计费，Colab 仍可能提前回收机器。' 'Billing continues. Colab can reclaim the VM early.')" \
+        "$(localize 'GPU 持续消耗 Colab 计算单元，Colab 仍可能提前回收机器。' 'Colab compute unit usage continues. Colab can reclaim the VM early.')" \
         "$(localize '内核后台执行 · Ultra / Pro+' 'Background kernel · Ultra / Pro+')" \
         "$(localize '前台连接 · 保留终端' 'Foreground · keep terminal open')" \
         "$(localize '虚拟机后台进程 · 内核可能空闲' 'VM background process · kernel may be idle')")
@@ -987,7 +990,7 @@ setup_menu() {
                    "$(localize 'Hermes + Google Drive · 恢复并自动备份' 'Hermes + Google Drive · restore and auto-save')")
         else
             status=$(python3 "$DIR/telegram_manager.py" --summary --lang "$UI_LANG") || status="?"
-            desc=$(localize "管理机器人  ·  $status" "Manager bot  ·  $status")
+            desc=$(localize "个人 Colab  ·  管理机器人  ·  $status" "Personal Colab  ·  Manager bot  ·  $status")
             items=("$(localize '管理机器人     绑定、启停、日志' 'Manager bot      Bind, start, stop, logs')"
                    "$(localize '聊天机器人     Telegram 权限、启动、换模型' 'Chat bot         Telegram access, launch, model')"
                    "$(localize '会话管理       GPU 开机、连接、关机' 'Sessions         Start, connect or stop a GPU')"
@@ -1221,7 +1224,7 @@ if (( VRAM >= 40 )); then
     CTX=16384
 fi
 
-# 优先使用 Colab 公开接口，缺少 alloc.py 时沿用官方 CLI。
+# 只申请个人 Colab 会话。不会根据环境变量、旧配置或 gcloud 自动选择项目。
 colab_allocate() {
     local py alloc_args cli
     py=$(colab_python)
@@ -1247,7 +1250,7 @@ try_allocate_once() {
     colab_allocate >"$ALLOCATE_LOG" 2>&1 &
     pid=$!
     start=$SECONDS
-    label=$(localize "向 Google 申请 ${GPU_LABEL}" "Requesting ${GPU_LABEL} from Google")
+    label=$(localize "向个人 Colab 账号申请 ${GPU_LABEL}" "Requesting ${GPU_LABEL} from personal Colab")
     while kill -0 "$pid" 2>/dev/null; do
         elapsed=$((SECONDS - start))
         if [[ -t 1 ]]; then
@@ -1282,8 +1285,8 @@ session_is_up() {
         if [[ "$GPU" != "$requested_gpu" || ( ( "$GPU" == A100 || "$GPU" == T4 ) && "$HIGH_MEM" != "$requested_high" ) ]]; then
             err "$(localize "会话 ${SESSION} 为 $(gpu_label)，与请求的 ${GPU_LABEL} 不符。" \
                             "Session ${SESSION} is $(gpu_label), requested ${GPU_LABEL}.")"
-            err "$(localize "已保留正在计费的会话。用 --session ${SESSION} 连接原机器。换规格前请先备份并手动停止旧会话。" \
-                            "The VM is still running and billed. Use --session ${SESSION} to connect, or back it up and stop it before changing shape.")"
+            err "$(localize "原会话仍在消耗 Colab 额度。用 --session ${SESSION} 连接原机器。换规格前请先备份并手动停止旧会话。" \
+                            "The VM is still using Colab units. Use --session ${SESSION} to connect, or back it up and stop it before changing shape.")"
             exit 1
         fi
         return 0
@@ -1540,7 +1543,7 @@ prepare_colab
 if session_is_up; then
     ok "$(localize "复用已有会话 ${SESSION}" "Reusing session ${SESSION}")"
 else
-    info "$(localize "新建 ${GPU_LABEL} 会话" "Creating a ${GPU_LABEL} session")"
+    info "$(localize "新建个人 Colab 会话 ${GPU_LABEL}，使用账号的 Colab 额度" "Creating a ${GPU_LABEL} session using your personal Colab allowance")"
     allocate_new_session
 fi
 

@@ -7,6 +7,7 @@ trap 'rm -rf "$tmp"' EXIT
 real_python=$(command -v python3)
 export REAL_PYTHON="$real_python"
 export HOME="$tmp/home" COLAB="$tmp/colab" TMPDIR="$tmp" NO_COLOR=1
+export COLAB_CLOUD_PROJECT=old-project COLAB_CLI_PUBLIC_API=1
 unset REQUEST_TIMEOUT
 export PATH="$tmp:$PATH"
 mkdir -p "$HOME/.ssh"
@@ -130,6 +131,7 @@ if [[ "${1##*/}" == alloc.py ]]; then
         exit 0
     fi
     [[ "$2 $3 $4 $5 $6" == "new --gpu A100 --session a100" ]] || exit 38
+    [[ "$COLAB_CLI_PUBLIC_API" == 0 && "$COLAB_CLI_ASSIGN_RETRIES" == 0 && "$*" != *--project* ]] || exit 61
     echo allocated >> "$TMPDIR/actions"
     shape=Standard
     if [[ "${*:7}" == *--high-mem* ]]; then shape=High-RAM; fi

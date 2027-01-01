@@ -1,6 +1,7 @@
 """Offline checks for Colab allocation and local registration."""
 
 import io
+import os
 import sys
 import unittest
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
@@ -40,14 +41,14 @@ class AttachTests(unittest.TestCase):
         with (
             patch.dict(sys.modules, modules),
             patch.object(sys, "argv", ["alloc.py", "attach", "--session", "a100", "--endpoint", "web-123"]),
-            patch.object(alloc, "resolve_project") as project,
-            patch.object(alloc, "create") as create,
+            patch.object(alloc, "create_public") as public,
+            patch.object(alloc, "create_personal") as create,
             patch.object(alloc, "delete_runtime") as delete,
             redirect_stdout(output),
             redirect_stderr(output),
         ):
             status = alloc.main()
-        for operation in (project, create, delete):
+        for operation in (public, create, delete):
             operation.assert_not_called()
         self.assertNotIn("sensitive-token", output.getvalue())
         self.assertNotIn("https://example.org", output.getvalue())
@@ -96,6 +97,58 @@ class AttachTests(unittest.TestCase):
         self.assertEqual(self.attach(), 1)
         self.store._save_raw.assert_not_called()
 
+    def test_default_new_uses_personal_account_even_with_old_cloud_settings(self):
+        options = Mock(return_value=("GPU", "A100", "HIGH_RAM"))
+        modules = {
+            "colab_cli.common": SimpleNamespace(state=self.state),
+            "colab_cli.state": SimpleNamespace(SessionState=SimpleNamespace),
+            "colab_cli.commands.session": SimpleNamespace(resolve_runtime_options=options),
+            "colab_cli.client": SimpleNamespace(ColabRequestError=ValueError, TooManyAssignmentsError=RuntimeError),
+            "colab_cli.utils": SimpleNamespace(get_status_code=lambda exc: 503),
+        }
+        self.state.client.assign.return_value = SimpleNamespace(endpoint=self.vm.endpoint)
+        self.state.client.list_assignments.side_effect = [[], [self.vm]]
+        self.store._load_raw.return_value = {"a100": SimpleNamespace(endpoint="reclaimed")}
+        out = io.StringIO()
+        with (
+            patch.dict(sys.modules, modules),
+            patch.dict(os.environ, COLAB_CLOUD_PROJECT="old-project", COLAB_CLI_PUBLIC_API="1"),
+            patch.object(sys, "argv", ["alloc.py", "new", "--session", "a100", "--gpu", "A100", "--high-mem"]),
+            patch.object(alloc, "create_public") as public,
+            patch.object(alloc, "call") as api,
+            patch("subprocess.run") as command,
+            patch("time.sleep"),
+            redirect_stdout(out),
+        ):
+            self.assertEqual(alloc.main(), 0)
+            self.assertFalse(self.state.use_public_api)
+            options.assert_called_once_with(gpu="A100", high_mem=True)
+            self.assertEqual(self.state.client.assign.call_args.kwargs,
+                             {"variant": "GPU", "accelerator": "A100", "shape": "HIGH_RAM"})
+            self.assertEqual(self.store._save_raw.call_args.args[1]["a100"].endpoint, self.vm.endpoint)
+            for failure, status in [(ValueError("sensitive-token"), 3), (RuntimeError(), 1), (TimeoutError(), 1)]:
+                self.state.client.assign.side_effect = failure
+                self.assertEqual(alloc.main(), status)
+        self.assertEqual(self.state.client.assign.call_count, 4)
+        self.assertIn("colab.research.google.com", out.getvalue())
+        self.assertNotIn("sensitive-token", out.getvalue())
+        for operation in (public, api, command, self.state.client.unassign):
+            operation.assert_not_called()
+
+    def test_new_does_not_replace_a_live_session_with_the_same_name(self):
+        self.store._load_raw.return_value = {"a100": SimpleNamespace(endpoint="live")}
+        self.state.client.list_assignments.return_value = [self.vm, SimpleNamespace(endpoint="live")]
+        with (
+            patch.dict(sys.modules, {
+                "colab_cli.common": SimpleNamespace(state=self.state),
+                "colab_cli.state": SimpleNamespace(SessionState=SimpleNamespace),
+            }),
+            redirect_stderr(io.StringIO()),
+        ):
+            self.assertEqual(alloc.attach(self.vm.endpoint, "a100", "zh", created=True), 1)
+        self.store._save_raw.assert_not_called()
+        self.state.client.unassign.assert_not_called()
+
 
 class AllocationTests(unittest.TestCase):
     def allocate(self, responses, *, high_mem=True, lang="zh"):
@@ -104,11 +157,10 @@ class AllocationTests(unittest.TestCase):
             patch.dict(sys.modules, {"colab_cli.common": Mock()}),
             patch.object(alloc, "call", side_effect=responses) as api,
             patch.object(alloc, "register_session") as register,
-            patch.object(alloc, "save_project"),
             patch.object(alloc, "delete_runtime") as delete,
             redirect_stdout(output),
         ):
-            status = alloc.create("A100", "a100", high_mem, "test", lang)
+            status = alloc.create_public("A100", "a100", high_mem, "test", lang)
         self.api = api
         self.register = register
         self.delete = delete
@@ -165,3 +217,7 @@ class AllocationTests(unittest.TestCase):
         self.assertIn("HTTP 403 PERMISSION_DENIED", self.output)
         self.assertNotIn("gcloud services enable", self.output)
         self.delete.assert_not_called()
+        with patch("subprocess.run") as command:
+            self.assertEqual(self.allocate([alloc.ApiError(403, "disabled", "SERVICE_DISABLED")]), 1)
+            self.assertEqual(self.api.call_count, 1)
+            command.assert_not_called()

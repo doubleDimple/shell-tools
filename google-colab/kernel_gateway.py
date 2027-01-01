@@ -127,8 +127,8 @@ def execute(args, state, runtime_cls):
     )
     print(
         tr(
-            "停止网关请在 SSH 中运行 hermes -p default gateway stop。停止网关后 GPU 仍会计费。",
-            "Run hermes -p default gateway stop over SSH to stop the gateway. GPU billing continues.",
+            "停止网关请在 SSH 中运行 hermes -p default gateway stop。停止网关后 GPU 仍会消耗 Colab 额度。",
+            "Run hermes -p default gateway stop over SSH to stop the gateway. The GPU still uses Colab compute units.",
         )
     )
 

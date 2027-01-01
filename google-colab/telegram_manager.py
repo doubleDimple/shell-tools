@@ -66,7 +66,6 @@ def config_for(args):
         raise SystemExit("请先绑定 / Bind first: colab-setup --manager-setup")
     token = saved.get("token", "")
     admin = str(saved.get("admin", ""))
-    project = alloc.resolve_project("")
     if args.setup:
         def tr(zh, en):
             return localized(args.lang, zh, en)
@@ -76,9 +75,6 @@ def config_for(args):
         hint = tr("（回车沿用）", " (Enter to keep)") if token else ""
         token = getpass.getpass(f"Bot token{hint} > ").strip() or token
         admin = input(tr("管理员个人数字 ID", "Admin user ID") + f" [{admin}] > ").strip() or admin
-        project = input(tr("Google Cloud 项目 ID（开机需要，可先留空）",
-                           "Google Cloud project ID (needed for startup, may leave blank)")
-                        + f" [{project}] > ").strip() or project
     lang = args.telegram_lang or saved.get("lang", args.lang)
     if lang not in LANGUAGES or not re.fullmatch(r"[1-9][0-9]{0,15}:[A-Za-z0-9_-]+", token):
         raise SystemExit("请检查令牌和语言 / Check the bot token and language.")
@@ -86,9 +82,7 @@ def config_for(args):
         validate(admin, "", "")
     except (TypeError, ValueError):
         raise SystemExit("请输入一位管理员的个人数字 ID / Enter one numeric Telegram user ID.") from None
-    if project and not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9:.-]{0,127}", project):
-        raise SystemExit("请核对项目 ID / Check the Google Cloud project ID.")
-    return {"admin": int(admin), "token": token, "lang": lang}, project
+    return {"admin": int(admin), "token": token, "lang": lang}
 
 
 def save_config(config):
@@ -164,9 +158,9 @@ class Machine:
 class Colab:
     """只使用登录时创建的 CLI 客户端，避免机器列表、用户令牌和启动响应进入 Telegram。"""
 
-    def __init__(self, state, project):
+    def __init__(self, state):
+        state.use_public_api = False
         self.state = state
-        self.project = project
 
     def sessions(self):
         # CLI 的 sync_sessions 会缓存会话名。长期运行时每次都重新匹配服务器和本机记录。
@@ -184,16 +178,16 @@ class Colab:
         return info.paid_compute_units_balance, info.consumption_rate_hourly, info.assignments_count
 
     def start(self, option):
-        if option not in GPU_OPTIONS or not self.project:
-            raise ValueError("Invalid GPU or project")
+        if option not in GPU_OPTIONS:
+            raise ValueError("Invalid GPU")
         gpu, high = option
         name = gpu.lower()
         if any(m.name == name or m.gpu == gpu for m in self.sessions()):
             return "existing"
         # 只复用开机逻辑。不开 SSH，不下载模型，不接收或执行用户输入的命令。
-        status = alloc.create(gpu, name, high, self.project, "en")
+        status = alloc.create_personal(gpu, name, high, "en")
         if status:
-            return {2: "project", 3: "capacity"}.get(status, "unknown")
+            return "capacity" if status == 3 else "unknown"
         if not any(m.name == name and m.gpu == gpu and (gpu not in ("A100", "T4") or m.high == high)
                    for m in self.sessions()):
             return "unknown"
@@ -317,15 +311,12 @@ class Manager:
         back = [(self.label("返回", "Back"), "home")]
         cancel = (self.label("取消", "Cancel"), "home")
         if action == "home":
-            self.show(tr("Colab 管理菜单\n请选择操作。", "Colab manager\nChoose an action."))
+            self.show(tr("个人 Colab · 管理菜单\n使用当前 Google 账号的 Colab 额度。",
+                         "Personal Colab · Manager\nUses the signed-in account’s Colab allowance."))
         elif action == "gpus":
-            if not self.colab.project:
-                self.show(tr("开机需要 Google Cloud 项目 ID，请在 VPS 重新运行 colab-setup --manager-setup。",
-                             "Set a Google Cloud project ID on the VPS with colab-setup --manager-setup."))
-                return
             choices = [(gpu + (" High-RAM" if high else ""), "start?", (gpu, high)) for gpu, high in GPU_OPTIONS]
-            self.show(tr("选择 GPU。High-RAM 增加系统内存，显存以实际分配为准。",
-                         "Choose a GPU. High-RAM increases system RAM. GPU memory varies."),
+            self.show(tr("选择个人 Colab GPU。High-RAM 增加系统内存，显存以实际分配为准。",
+                         "Choose a personal Colab GPU. High-RAM increases system RAM. GPU memory varies."),
                       [choices[i:i + 2] for i in range(0, len(choices), 2)] + [back])
         elif action in ("list", "stops"):
             machines = self.colab.sessions()
@@ -345,8 +336,10 @@ class Manager:
         elif action == "start?":
             gpu, high = value
             label = gpu + (" High-RAM" if high else "")
-            self.show(label + "\n" + tr("开机后持续消耗算力，仅开机，不安装模型。90 秒内确认。",
-                                         "Billing starts on allocation. No model is installed. Confirm within 90 seconds."),
+            balance, _, _ = self.colab.usage()
+            self.show(label + "\n" + tr(
+                f"个人 Colab · 余额 {balance:.2f} 个计算单元\n运行会消耗 Colab 额度。仅开机，不安装模型。90 秒内确认。",
+                f"Personal Colab · {balance:.2f} compute units left\nUses Colab allowance. No model install. Confirm within 90 seconds."),
                       [[(self.label("确认开机", "Confirm start"), "start", value), cancel]], confirm=True)
         elif action == "stop?":
             self.show(value.label + "\n" + tr("关机会清空虚拟机磁盘，未备份的文件将丢失。90 秒内确认。",
@@ -363,9 +356,9 @@ class Manager:
             elif result == "existing":
                 self.show(tr("同名或同型号机器已在运行，未重复开机。", "Name or GPU already running. No new VM requested."))
             elif result == "capacity":
-                self.show(tr("暂时未分配到 GPU。请先查会话再重试。", "GPU unavailable. Check sessions before retrying."))
-            elif result == "project":
-                self.show(tr("请检查项目 ID 和 Colab API 是否已启用。", "Check your project ID and Colab API access."))
+                self.show(tr("请先查运行中的会话。若没有目标 GPU，可在 Colab 网页选卡，再用 VPS 控制台连接。",
+                             "Check running sessions first. You can also select a GPU in Colab and connect from the VPS.")
+                          + "\nhttps://colab.research.google.com/")
             else:
                 self.show(tr("未确认开机成功，请先查看运行中的会话。", "Startup unconfirmed. Check running sessions."))
         elif action == "stop":
@@ -592,19 +585,17 @@ def main():
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise SystemExit("管理机器人已在运行 / Manager already running.") from None
-        config, project = config_for(args)
+        config = config_for(args)
         api = Telegram(config["token"])
         me = api("getMe")
         if api("getWebhookInfo").get("url"):
             raise SystemExit("请使用未绑定 Webhook 的独立机器人 / Use a dedicated bot without a webhook.")
         from colab_cli.common import state
 
-        backend = Colab(state, project)
-        print("检查 Google 登录 / Checking Google sign-in…", flush=True)
+        backend = Colab(state)
+        print("请登录有 Colab 权益的个人账号 / Sign in with the account that has your Colab benefits.", flush=True)
         check_google_login(backend, args.lang)
         if args.setup:
-            if project:
-                alloc.save_project(project)
             save_config(config)
         manager = Manager(api, me["id"], config, backend)
         if args.background:

@@ -117,7 +117,6 @@ class BackgroundTests(unittest.TestCase):
                 steps.extend([
                     (b"Bot token", b"33:fake-token"),
                     ("管理员个人数字 ID".encode(), b"123"),
-                    (b"Google Cloud", b""),
                     ("输入隐藏，q 取消".encode(), b"https://example.invalid/sign-in"),
                     ("你粘贴了网址".encode(), None),
                     ("输入隐藏，q 取消".encode(), b"expired"),
@@ -137,6 +136,7 @@ class BackgroundTests(unittest.TestCase):
                         if not chunk:
                             self.fail(f"Unexpected EOF before {prompt!r}")
                         output += chunk
+                    self.assertNotIn(b"Google Cloud", output)
                     self.assertNotIn(b"fake-token", output)
                     self.assertNotIn(b"test-code", output)
                     self.assertNotIn(b"example.invalid", output)
