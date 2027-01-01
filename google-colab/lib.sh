@@ -84,7 +84,7 @@ COLAB_BIN="${COLAB:-${HOME}/.local/bin/colab}"
 copy_colab_files() {
     local src="$1" dest="$2" mode="${3:-optional}" file
     mkdir -p "$dest"
-    for file in lib.sh setup.sh init.sh code.sh remote-init.sh alloc.py colab_keyring.py kernel_gateway.py telegram_manager.py \
+    for file in lib.sh setup.sh init.sh code.sh remote-init.sh alloc.py colab_keyring.py kernel_gateway.py telegram_manager.py vm_models.py \
                 hermes.sh hermes_colab.py hermes_drive.py telegram_roles.py menu.py bot.sh bot.py README.md; do
         if [[ -f "$src/$file" && ! -L "$src/$file" ]]; then
             cp "$src/$file" "$dest/$file"

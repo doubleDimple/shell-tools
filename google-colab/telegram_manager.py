@@ -20,14 +20,20 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+from textwrap import dedent
 
 import alloc
+import vm_models
+from kernel_gateway import kernel_states
 from telegram_roles import LANGUAGES, localized, validate
 
 CONFIG = Path.home() / ".config/google-colab/manager.json"
 GPU_OPTIONS = (("T4", False), ("T4", True), ("L4", False), ("G4", False),
                ("A100", False), ("A100", True), ("H100", False))
 CONFIRM_SECONDS = 90
+# 后台启动后，setup.sh 下载的临时目录可能已删除。提前读入本次安装包的脚本。
+VM_SCRIPT = Path(vm_models.__file__).read_text(encoding="utf-8")
+OLLAMA_INIT = Path(__file__).with_name("remote-init.sh").read_text(encoding="utf-8")
 
 
 class TelegramError(Exception):
@@ -162,6 +168,52 @@ class Machine:
         name = self.name if re.fullmatch(r"[A-Za-z0-9_.-]{1,40}", self.name) else "?"
         return f"{name} · {self.gpu}" + (" High-RAM" if self.high else "")
 
+    @property
+    def supports_models(self):
+        return any(self.gpu == gpu for gpu, _ in GPU_OPTIONS)
+
+
+def model_cell(tag, prefix, timeout):
+    # 传给实例的只有固定脚本和白名单标签。运行时限也在实例端执行。
+    return dedent(f"""\
+        import subprocess, sys
+        try:
+            result = subprocess.run(
+                [sys.executable, "-I", "-c", {VM_SCRIPT!r}, {tag!r}, {str(time.time() + 60)!r}],
+                input={OLLAMA_INIT if tag else ''!r}, text=True, timeout={timeout},
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True,
+            )
+            print({prefix!r} + result.stdout.strip(), flush=True)
+        except subprocess.TimeoutExpired:
+            print({prefix!r} + '{{"status":"timeout"}}', flush=True)
+        """)
+
+
+def model_task(proxy, tag):
+    from colab_cli.runtime import ColabRuntime
+
+    # 不接管聊天网关、SSH 或笔记本的内核，也不创建新的 Colab 实例。
+    previous = kernel_states(proxy)
+    runtime = ColabRuntime(proxy.url, proxy.token)
+    owned = False
+    try:
+        _ = runtime.kernel_client
+        if not runtime.kernel_id or runtime.kernel_id in previous:
+            return {"status": "busy"}
+        owned = True
+        prefix = secrets.token_hex(16) + ":"
+        limit = vm_models.INSTALL_SECONDS if tag else 30
+        outputs = runtime.execute_code(model_cell(tag, prefix, limit), timeout=limit + 30)
+        for output in outputs:
+            if output.get("output_type") != "stream":
+                continue
+            for line in output.get("text", "").splitlines():
+                if line.startswith(prefix):
+                    return json.loads(line[len(prefix):])
+        return {"status": "unknown"}
+    finally:
+        runtime.stop(shutdown_kernel=owned)
+
 
 class Colab:
     """只使用登录时创建的 CLI 客户端，避免机器列表、用户令牌和启动响应进入 Telegram。"""
@@ -169,10 +221,13 @@ class Colab:
     def __init__(self, state):
         state.use_public_api = False
         self.state = state
+        self.started_machine = None
 
     def sessions(self, client=None):
+        return self._machines((client or self.state.client).list_assignments())
+
+    def _machines(self, active):
         # CLI 的 sync_sessions 会缓存会话名。长期运行时每次都重新匹配服务器和本机记录。
-        active = (client or self.state.client).list_assignments()
         names = {s.endpoint: s.name for s in self.state.store.list().values()}
         return [
             Machine(names.get(a.endpoint, "?"), a.endpoint,
@@ -181,11 +236,25 @@ class Colab:
             for a in active
         ]
 
+    def models(self, target, tag=""):
+        if not target.supports_models or (tag and tag not in vm_models.MODELS):
+            return {"status": "invalid"}
+        active = self.state.client.list_assignments()
+        for machine, assignment in zip(self._machines(active), active):
+            if not target.endpoint or machine != target:
+                continue
+            proxy = assignment.runtime_proxy_info
+            if not proxy.url.startswith("https://") or not proxy.token or proxy.token_expires_in_seconds <= 0:
+                return {"status": "unknown"}
+            return model_task(proxy, tag)
+        return {"status": "changed"}
+
     def usage(self):
         info = self.state.client.get_consumption_user_info()
         return info.paid_compute_units_balance, info.consumption_rate_hourly, info.assignments_count
 
     def start(self, option):
+        self.started_machine = None
         if option not in GPU_OPTIONS:
             raise ValueError("Invalid GPU")
         try:
@@ -204,10 +273,11 @@ class Colab:
             return "timeout"
         if status:
             return "capacity" if status == 3 else "unknown"
-        if not any(m.name == name and m.gpu == gpu and (gpu not in ("A100", "T4") or m.high == high)
-                   for m in self.sessions(client)):
-            return "unknown"
-        return "started"
+        for machine in self.sessions(client):
+            if machine.name == name and machine.gpu == gpu and (gpu not in ("A100", "T4") or machine.high == high):
+                self.started_machine = machine
+                return "started"
+        return "unknown"
 
     def stop(self, target):
         # 确认消息中的地址只能来自服务端。即便同名会话已重新开机，也不可关闭新机器。
@@ -226,6 +296,14 @@ class Colab:
         return "stopped"
 
 
+@dataclass
+class Installation:
+    target: Machine
+    tag: str
+    started: float
+    status: str = ""
+
+
 class Manager:
     def __init__(self, api, bot_id, config, colab):
         self.api = api
@@ -237,6 +315,7 @@ class Manager:
         self.message_id = None
         self.expires = 0
         self.pending = None
+        self.job = None
 
     def tr(self, zh, en):
         return localized(self.lang, zh, en)
@@ -245,11 +324,106 @@ class Manager:
         return localized(self.lang, zh, en, sep=" / ")
 
     def home(self):
-        return [
+        rows = [
             [(self.label("🟢 选 GPU 开机", "Start GPU"), "gpus")],
-            [(self.label("运行中", "Sessions"), "list"), (self.label("算力余额", "Usage"), "usage")],
+            [(self.label("运行中实例", "Sessions"), "list"), (self.label("算力余额", "Usage"), "usage")],
+            [(self.label("📦 安装模型", "Install model"), "install-list")],
             [(self.label("🔴 选择关机", "Stop VM"), "stops")],
         ]
+        if self.job:
+            rows.insert(-1, [(self.label("安装状态", "Install status"), "install-status")])
+        return rows
+
+    def model_result(self, status):
+        messages = {
+            "installed": ("✅ 安装完成，已核对本地模型。", "✅ Installed and verified on the VM."),
+            "present": ("已安装，跳过下载。", "Already installed. Download skipped."),
+            "changed": ("实例已变化，请重新选择。", "Session changed. Select the VM again."),
+            "busy": ("实例正在安装或内核忙，请稍后查看。", "Installer or kernel busy. Check again later."),
+            "memory": ("当前显存不足，请选择更小的模型。", "Insufficient VRAM. Choose a smaller model."),
+            "timeout": ("等待超时，未重试。请在「运行中实例」核对。", "Timed out. No retry. Check Sessions."),
+            "expired": ("请求已过期，请重新选择。", "Request expired. Select the VM again."),
+            "service": ("Ollama 未启动，请检查实例。", "Ollama did not start. Check the VM."),
+            "connecting": ("暂时连不上这台实例。刚开机时请稍等再刷新。", "VM unavailable. Give a new GPU a moment, then refresh."),
+            "invalid": ("请重新选择 GPU 和模型。", "Select the GPU and model again."),
+            "failed": ("操作失败，请检查实例的网络、磁盘和 Ollama。", "Check VM networking, disk space and Ollama."),
+        }
+        return self.tr(*messages.get(status, ("无法确认结果，请刷新「运行中实例」。",
+                                              "Result unconfirmed. Refresh Sessions.")))
+
+    def model_menu(self, machine, info, choose):
+        status = info.get("status")
+        if status != "info":
+            rows = None
+            if status in ("busy", "connecting", "timeout", "failed", "unknown"):
+                rows = [[(self.label("刷新", "Refresh"), "models" if choose else "instance", machine)],
+                        [(self.label("返回实例列表", "Sessions"), "list"), (self.label("主菜单", "Menu"), "home")]]
+            self.show(machine.label + "\n" + self.model_result(status), rows)
+            return
+        memory, disk = info["memory"], info["disk"]
+        if type(memory) is not int or type(disk) is not int or not (0 < memory < 10**7 and 0 <= disk < 10**7):
+            self.show(self.model_result("unknown"))
+            return
+        installed = [tag for tag in info["models"] if vm_models.model_name(tag)]
+        summary = ", ".join(installed[:16]) or self.label("无", "None")
+        if len(installed) > 16:
+            summary += " …"
+        text = machine.label + "\n" + self.tr(f"显存 {memory / 1024:.1f} GiB · 可用磁盘 {disk} GiB",
+                                            f"VRAM {memory / 1024:.1f} GiB · Free disk {disk} GiB")
+        text += "\n" + self.label("已安装", "Installed") + " · " + summary
+        if not info["ollama"]:
+            text += "\n" + self.tr("首次安装会自动准备 Ollama。", "First install will set up Ollama.")
+        if choose:
+            tags = [tag for tag in vm_models.choices(memory) if tag not in installed]
+            rows = [[(tag, "install?", (machine, tag))] for tag in tags]
+            if tags:
+                text += "\n\n" + self.tr("按显存筛选，请选择要安装的模型。", "Choose a model that fits this GPU.")
+            else:
+                text += "\n\n" + self.tr("没有可新增的适配模型。", "No additional models for this GPU.")
+        else:
+            rows = [[(self.label("📦 安装模型", "Install model"), "choose", (machine, info))],
+                    [(self.label("刷新", "Refresh"), "instance", machine),
+                     (self.label("关机", "Stop VM"), "stop?", machine)]]
+        rows.append([(self.label("返回实例列表", "Sessions"), "list"), (self.label("主菜单", "Menu"), "home")])
+        self.show(text, rows)
+
+    def job_text(self, job):
+        header = f"{job.target.label} · {job.tag}\n"
+        if job.status:
+            return header + self.model_result(job.status)
+        seconds = int(time.monotonic() - job.started)
+        return header + self.tr(f"正在安装，已等待 {seconds} 秒。完成后会私聊通知，可继续使用菜单。",
+                                f"Installing · {seconds}s elapsed. Keep using the menu. You’ll get a DM when done.")
+
+    def install_worker(self, job):
+        # 后台下载独立于菜单线程，不编辑用户正在操作的菜单或替换其确认按钮。
+        try:
+            status = self.colab.models(job.target, job.tag).get("status")
+            job.status = status if isinstance(status, str) and status else "unknown"
+        except TimeoutError:
+            job.status = "timeout"
+        except Exception:  # noqa: BLE001
+            job.status = "unknown"
+        try:
+            self.api("sendMessage", chat_id=self.admin, text=self.job_text(job) + "\n/menu")
+        except TelegramError:
+            print("安装通知发送失败 / Check install status in /menu.", flush=True)
+
+    def start_install(self, target, tag):
+        if self.job and not self.job.status:
+            self.show(self.job_text(self.job))
+            return
+        if tag not in vm_models.MODELS or not target.supports_models:
+            self.show(self.model_result("invalid"))
+            return
+        job = Installation(target, tag, time.monotonic())
+        self.job = job
+        try:
+            self.show(self.job_text(job))
+            threading.Thread(target=self.install_worker, args=(job,), daemon=True).start()
+        except Exception:
+            job.status = "unknown"
+            raise
 
     def show(self, text, rows=None, *, confirm=False):
         actions = {}
@@ -334,17 +508,52 @@ class Manager:
             self.show(tr("选择个人 Colab GPU。High-RAM 增加系统内存，显存以实际分配为准。",
                          "Choose a personal Colab GPU. High-RAM increases system RAM. GPU memory varies."),
                       [choices[i:i + 2] for i in range(0, len(choices), 2)] + [back])
-        elif action in ("list", "stops"):
+        elif action in ("list", "install-list", "stops"):
             machines = self.colab.sessions()
             if not machines:
                 self.show(tr("当前没有运行中的机器。", "No running VMs."))
                 return
             labels = [f"{i}. {m.label}" for i, m in enumerate(machines, 1)]
             if action == "list":
-                self.show(tr("运行中的会话", "Running sessions") + "\n" + "\n".join(labels))
+                rows = [[(label, "instance", m)] for label, m in zip(labels, machines)]
+                self.show(tr("点选运行中的实例查看详情。", "Select a running VM for details.") + "\n" + "\n".join(labels),
+                          rows + self.home())
+            elif action == "install-list":
+                rows = [[(label, "models", m)] for label, m in zip(labels, machines) if m.supports_models]
+                if rows:
+                    self.show(tr("选择安装模型的 GPU 实例。", "Choose a GPU for the model."), rows + [back])
+                else:
+                    self.show(tr("当前没有可安装模型的 GPU 实例。", "No supported GPU running."))
             else:
                 self.show(tr("选择要停止的机器。下一步需确认。", "Choose one VM to stop, then confirm."),
                           [[(label, "stop?", m)] for label, m in zip(labels, machines)] + [back])
+        elif action in ("instance", "models"):
+            if not value.supports_models:
+                self.show(value.label + "\n" + tr("该机型不支持菜单安装模型。", "Model install unavailable on this VM."),
+                          [[(self.label("关机", "Stop VM"), "stop?", value)], back])
+                return
+            self.show(value.label + "\n" + tr("正在读取显存和本地模型…", "Checking VRAM and local models…"), [])
+            try:
+                info = self.colab.models(value)
+            except (OSError, RuntimeError):
+                info = {"status": "connecting"}
+            self.model_menu(value, info, action == "models")
+        elif action == "choose":
+            self.model_menu(*value, choose=True)
+        elif action == "install?":
+            if self.job and not self.job.status:
+                self.show(self.job_text(self.job))
+                return
+            machine, tag = value
+            self.show(f"{machine.label}\n📦 {tag}\n" + tr(
+                "下载到这台实例的临时磁盘，不切换 Hermes。运行消耗 Colab 额度，安装限时 20 分钟。90 秒内确认。",
+                "Downloads to this VM’s temporary disk. Keeps the current Hermes model. Uses Colab units. "
+                "20-minute install limit. Confirm within 90 seconds."),
+                [[(self.label("确认安装", "Confirm install"), "install", value), cancel]], confirm=True)
+        elif action == "install":
+            self.start_install(*value)
+        elif action == "install-status":
+            self.show(self.job_text(self.job))
         elif action == "usage":
             balance, rate, count = self.colab.usage()
             self.show(tr(f"剩余 {balance:.2f} 个计算单元\n当前每小时消耗 {rate:.2f}\n运行中 {count} 台",
@@ -358,8 +567,11 @@ class Manager:
                 f"Personal Colab · {balance:.2f} compute units left\nUses Colab allowance. No model install. Confirm within 90 seconds."),
                       [[(self.label("确认开机", "Confirm start"), "start", value), cancel]], confirm=True)
         elif action == "stop?":
-            self.show(value.label + "\n" + tr("关机会清空虚拟机磁盘，未备份的文件将丢失。90 秒内确认。",
-                                               "Stopping erases the VM disk. Unsaved data will be lost. Confirm within 90 seconds."),
+            warning = ""
+            if self.job and not self.job.status and self.job.target.endpoint == value.endpoint:
+                warning = tr("这台机器正在安装模型，关机会中断安装。", "Stopping will interrupt this install.") + "\n"
+            self.show(value.label + "\n" + warning + tr("关机会清空虚拟机磁盘，未备份的文件将丢失。90 秒内确认。",
+                                                         "Stopping erases the VM disk. Unsaved data will be lost. Confirm within 90 seconds."),
                       [[(self.label("确认关机", "Confirm stop"), "stop", value), cancel]], confirm=True)
         elif action == "start":
             self.show(tr("正在申请 GPU，本次最多等待 90 秒，不自动重试。",
@@ -367,13 +579,15 @@ class Manager:
             result = self.colab.start(value)
             if result == "started":
                 name = value[0].lower()
-                self.show(tr(f"已开机 · {name}\n在 VPS 另开终端配置聊天机器人，请使用另一枚令牌。",
-                             f"VM ready · {name}\nUse a separate VPS terminal and a different token for the chat bot.")
-                          + f"\ncolab-setup --session {name} --telegram-setup --foreground --drive --telegram-lang {self.lang}")
+                self.show(tr(f"已开机 · {name}\n点下方按钮选模型。另绑聊天机器人时，在 VPS 使用另一枚令牌。",
+                             f"VM ready · {name}\nPick a model below. To set up chat on the VPS, use a separate token.")
+                          + f"\ncolab-setup --session {name} --telegram-setup --foreground --drive --telegram-lang {self.lang}",
+                          [[(self.label(f"📦 为 {name} 安装模型", f"Install model on {name}"), "models",
+                             self.colab.started_machine)], back])
             elif result == "existing":
                 self.show(tr("同名或同型号机器已在运行，未重复开机。", "Name or GPU already running. No new VM requested."))
             elif result == "timeout":
-                self.show(tr("申请超时，未重试。Google 可能已经收到申请，请先点「运行中」核对。",
+                self.show(tr("申请超时，未重试。Google 可能已经收到申请，请先点「运行中实例」核对。",
                              "Request timed out. No retry. Check Sessions first because Google may have received it."))
             elif result == "capacity":
                 self.show(tr("请先查运行中的会话。若没有目标 GPU，可在 Colab 网页选卡，再用 VPS 控制台连接。",

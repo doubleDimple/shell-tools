@@ -41,7 +41,7 @@ if [[ -z "$DIR" || ! -f "$DIR/lib.sh" ]]; then
     DIR="${HOME}/.config/google-colab/src"
     mkdir -p "$DIR"
     BASE="https://raw.githubusercontent.com/doubleDimple/shell-tools/master/google-colab"
-    for f in lib.sh setup.sh init.sh remote-init.sh code.sh alloc.py colab_keyring.py kernel_gateway.py telegram_manager.py bot.sh hermes.sh hermes_colab.py hermes_drive.py telegram_roles.py menu.py bot.py README.md; do
+    for f in lib.sh setup.sh init.sh remote-init.sh code.sh alloc.py colab_keyring.py kernel_gateway.py telegram_manager.py vm_models.py bot.sh hermes.sh hermes_colab.py hermes_drive.py telegram_roles.py menu.py bot.py README.md; do
         curl -fsSL --retry 3 -o "$DIR/$f" "$BASE/$f"
     done
     chmod 755 "$DIR/setup.sh" "$DIR/init.sh" "$DIR/code.sh" "$DIR/remote-init.sh" "$DIR/alloc.py" "$DIR/bot.sh" "$DIR/hermes.sh"
@@ -102,7 +102,9 @@ VPS  ·  $(localize 'Telegram 管理菜单（独立机器人，只接受管理�
   colab-setup --manager-setup --background
   $(localize 'VPS 无系统钥匙串时，脚本为当前用户加密保存 Colab 登录。Drive 挂载单独授权。' 'On a VPS without a system keyring, the script stores encrypted credentials for this user. Drive access is separate.')
   colab-setup --logout    $(localize '清除本地 Colab 登录，先停止管理机器人。不会关闭 GPU。' 'Clear local Colab credentials after stopping the manager. GPUs stay running.')
-  $(localize '私聊 /start 或 /menu 选 GPU、开机、查会话和余额、关机。' 'DM /start or /menu to select a GPU, start, list, check usage or stop.')
+  $(localize '私聊 /menu 可选 GPU 开机、查余额、查看运行中实例或关机。' 'DM /menu to start a GPU, check usage, inspect sessions or stop a VM.')
+  $(localize '安装模型 → 选择运行中的 GPU → 选择模型 → 确认安装。仅下载到该实例，不切换 Hermes。' 'Install model → choose a running GPU → choose a model → confirm. Downloads to that VM and keeps the current Hermes model.')
+  $(localize '更新后运行 colab-setup，选 1 管理机器人 → 重启管理机器人，然后重新发送 /menu。' 'After updating, run colab-setup → 1 Manager bot → Restart manager. Then send /menu again.')
   $(localize '查看管理进程、停止管理进程、使用已保存的配置启动（按需执行一条）' 'Check, stop, or start the manager with saved settings. Run one as needed.')
   colab-setup --manager-status
   colab-setup --manager-stop

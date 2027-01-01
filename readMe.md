@@ -83,7 +83,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/doubleDimple/shell-tools/mas
 
 ## google-colab · Colab GPU、开源模型和 Hermes Agent
 
-**用手机管理 Colab**　按 [VPS 安装与 Telegram 管理机器人绑定步骤](./google-colab/README.md#在-vps-上安装和运行-colab-setup) 配置后，私聊机器人发送 `/menu` 即可选择 GPU、开机、查看会话与余额、关机。管理机器人常驻 VPS，关闭 Mac 后仍可使用。
+**用手机管理 Colab**　按 [VPS 安装与 Telegram 管理机器人绑定步骤](./google-colab/README.md#在-vps-上安装和运行-colab-setup) 配置后，私聊机器人发送 `/menu` 即可选 GPU 开机、查看运行中实例、安装模型、查余额和关机。管理机器人常驻 VPS，关闭 Mac 后仍可使用。
 
 用 `google-colab/setup.sh` 开机、管理会话和安装 Ollama 模型。运行 `chat` 对话，用 `colab-code` 编辑本机项目，或在 GPU 上启动 Hermes Agent，让它操作文件、运行命令、使用技能。终端使用无需 Telegram 凭据。要在私聊或群里使用 Hermes，另行配置[聊天机器人和管理员权限](./google-colab/README.md#telegram-管理员和普通用户)。
 

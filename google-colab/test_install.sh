@@ -32,6 +32,8 @@ grep -Fq '选 1 管理机器人' "$tmp/help"
 grep -Fq -- '--manager-setup --background' "$tmp/help"
 grep -Fq -- '--manager-status' "$tmp/help"
 [[ -s "$app/telegram_manager.py" ]]
+[[ -s "$app/vm_models.py" ]]
+grep -Fq '确认安装' "$tmp/help"
 [[ -s "$app/colab_keyring.py" ]]
 grep -Fq -- '--logout' "$tmp/help"
 [[ ! -e "$app/bot.env" && ! -e "$HOME/.ssh" && ! -e "$HOME/.config" ]]

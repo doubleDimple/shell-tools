@@ -4,6 +4,7 @@ import io
 import json
 import os
 import tempfile
+import threading
 import unittest
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext, redirect_stdout
@@ -27,6 +28,9 @@ class MenuTests(unittest.TestCase):
         self.backend = Mock()
         self.backend.usage.return_value = (123.45, 0.0, 0)
         self.backend.sessions.return_value = [VM]
+        self.backend.started_machine = VM
+        self.backend.models.return_value = {"status": "info", "memory": 40536, "disk": 95,
+                                            "models": ["qwen3:14b"], "ollama": True}
         self.api = Mock(return_value={"message_id": 11})
         self.manager = tm.Manager(self.api, 99, CONFIG, self.backend)
         self.pool = ThreadPoolExecutor(max_workers=1)
@@ -97,6 +101,118 @@ class MenuTests(unittest.TestCase):
         self.click("运行中")
         self.backend.start.assert_called_once_with(("A100", True))
         self.backend.stop.assert_not_called()
+
+    def test_fresh_start_goes_directly_to_verified_machine(self):
+        self.backend.start.return_value = "started"
+        self.dispatch(message())
+        for label in ("选 GPU", "A100 High-RAM", "确认开机", "安装模型"):
+            self.click(label)
+        self.backend.models.assert_called_once_with(VM)
+        self.assertIn("39.6 GiB", self.api.call_args.kwargs["text"])
+        self.assertNotIn("llama3.1:70b", str(self.api.call_args.kwargs))
+        self.click("qwen3.5:35b")
+        self.assertIn("不切换 Hermes", self.api.call_args.kwargs["text"])
+        confirm = self.button("Confirm install")
+        with patch("telegram_manager.time.monotonic", return_value=self.manager.expires + 1):
+            self.dispatch(confirm)
+        self.click("取消")
+        self.dispatch(confirm)
+        self.backend.models.assert_called_once_with(VM)
+        self.backend.start.assert_called_once_with(("A100", True))
+
+    def test_select_second_session_install_once_and_receive_private_result(self):
+        t4 = tm.Machine("second", "other-endpoint", "T4", False)
+        self.backend.sessions.return_value = [VM, t4]
+        self.backend.models.return_value.update(memory=15360, models=["qwen3:14b", "bad token\n", "xyz:cloud"])
+        self.dispatch(message("/menu"))
+        self.click("运行中实例")
+        self.click("second")
+        self.assertIn("15.0 GiB", self.api.call_args.kwargs["text"])
+        self.assertIn("qwen3:14b", self.api.call_args.kwargs["text"])
+        self.click("安装模型")
+        markup = str(self.api.call_args.kwargs["reply_markup"])
+        self.assertNotIn("qwen3:14b", markup)
+        self.assertNotIn("qwen3:32b", markup)
+        self.click("llama3.1:8b")
+        self.assertIn(t4.label, self.api.call_args.kwargs["text"])
+        self.backend.models.assert_called_once_with(t4)
+        entered, release, notified = threading.Event(), threading.Event(), threading.Event()
+
+        def download(target, tag):
+            entered.set()
+            release.wait(5)
+            return {"status": "installed"}
+
+        def notify(method, **data):
+            if method == "sendMessage" and "安装完成" in data.get("text", ""):
+                notified.set()
+            return {"message_id": 11}
+
+        self.api.side_effect = notify
+        self.backend.models.side_effect = download
+        confirm = self.button("确认安装")
+        try:
+            self.dispatch(confirm)
+            self.assertTrue(entered.wait(2))
+            self.dispatch(confirm)
+            self.click("安装状态")
+            self.assertIn("正在安装", self.api.call_args.kwargs["text"])
+            self.click("算力余额")
+            self.backend.usage.assert_called_once()
+            self.click("选择关机")
+            self.click("second")
+            self.assertIn("中断安装", self.api.call_args.kwargs["text"])
+        finally:
+            release.set()
+        self.assertTrue(notified.wait(2))
+        self.assertEqual(self.api.call_args.kwargs["chat_id"], 123)
+        self.assertEqual(self.backend.models.call_count, 2)
+        self.backend.models.assert_called_with(t4, "llama3.1:8b")
+        self.click("取消")  # 安装通知不能破坏正在显示的菜单。
+        self.click("安装状态")
+        self.assertIn("Installed and verified", self.api.call_args.kwargs["text"])
+        for secret in (t4.endpoint, VM.endpoint, "bad token", "xyz:cloud"):
+            self.assertNotIn(secret, str(self.api.call_args_list))
+        self.backend.start.assert_not_called()
+        self.backend.stop.assert_not_called()
+
+    def test_install_menu_does_not_allocate_or_offer_cpu(self):
+        self.dispatch(message())
+        self.backend.sessions.return_value = []
+        self.click("安装模型")
+        self.assertIn("No running VMs", self.api.call_args.kwargs["text"])
+        cpu = tm.Machine("cpu", "private", "CPU", False)
+        self.backend.sessions.return_value = [cpu]
+        self.click("安装模型")
+        self.assertIn("No supported GPU", self.api.call_args.kwargs["text"])
+        self.backend.sessions.return_value = [cpu, VM]
+        self.click("安装模型")
+        self.assertNotIn("cpu", str(self.api.call_args.kwargs))
+        self.backend.models.return_value = {"status": "changed"}
+        self.click("a100")
+        self.assertIn("实例已变化", self.api.call_args.kwargs["text"])
+        self.backend.start.assert_not_called()
+
+    def test_install_error_does_not_expose_remote_details(self):
+        job = tm.Installation(VM, "qwen3:14b", 0)
+        for error, text in ((RuntimeError("sensitive Google URL"), "无法确认"), (TimeoutError(), "等待超时")):
+            self.backend.models.side_effect = error
+            self.manager.install_worker(job)
+            self.assertIn(text, self.api.call_args.kwargs["text"])
+            self.assertNotIn("sensitive", str(self.api.call_args_list))
+
+    def test_unready_vm_manual_refresh_does_not_request_a_new_gpu(self):
+        self.backend.models.side_effect = [RuntimeError("private proxy details"), self.backend.models.return_value]
+        self.dispatch(message())
+        self.click("安装模型")
+        self.click("a100")
+        self.assertIn("刚开机", self.api.call_args.kwargs["text"])
+        self.assertNotIn("private proxy", str(self.api.call_args_list))
+        self.backend.models.assert_called_once_with(VM)
+        self.click("刷新")
+        self.assertIn("qwen3:32b", str(self.api.call_args.kwargs["reply_markup"]))
+        self.assertEqual(self.backend.models.call_count, 2)
+        self.backend.start.assert_not_called()
 
     def test_stop_requires_selection_and_unique_fresh_button(self):
         self.dispatch(message("/menu"))
@@ -181,6 +297,7 @@ class ColabTests(unittest.TestCase):
             create.assert_not_called()
             self.state.client.list_assignments.side_effect = [[], [self.server]]
             self.assertEqual(self.backend.start(("A100", True)), "started")
+            self.assertEqual(self.backend.started_machine, VM)
             create.assert_called_once()
             self.assertEqual(create.call_args.args, ("A100", "a100", True, "en"))
             self.assertIsInstance(create.call_args.kwargs["client"].session, tm.alloc.AllocationSession)
@@ -206,6 +323,24 @@ class ColabTests(unittest.TestCase):
         self.assertEqual(self.backend.stop(VM), "changed")
         self.state.client.unassign.assert_not_called()
         self.store._save_raw.assert_not_called()
+
+    def test_install_only_on_exact_assignment_with_fresh_proxy(self):
+        proxy = self.server.runtime_proxy_info = SimpleNamespace(
+            url="https://vm.invalid/", token="token", token_expires_in_seconds=900)
+        with patch("telegram_manager.model_task", return_value={"status": "installed"}) as task:
+            self.assertEqual(self.backend.models(VM, "qwen3:14b;whoami")["status"], "invalid")
+            self.server.endpoint = "new"
+            self.store.list.return_value = {"a100": tm.Machine("a100", "new", "A100", True)}
+            self.assertEqual(self.backend.models(VM, "qwen3:14b")["status"], "changed")
+            self.server.endpoint = VM.endpoint
+            self.store.list.return_value = {"a100": VM}
+            proxy.token_expires_in_seconds = 0
+            self.assertEqual(self.backend.models(VM)["status"], "unknown")
+            task.assert_not_called()
+            proxy.token_expires_in_seconds = 90
+            self.assertEqual(self.backend.models(VM, "qwen3:14b")["status"], "installed")
+            task.assert_called_once_with(proxy, "qwen3:14b")
+        self.state.client.unassign.assert_not_called()
 
     def test_stop_only_selected_endpoint_and_verify(self):
         self.state.client.list_assignments.side_effect = [[self.server], []]
