@@ -42,10 +42,10 @@ install_colab_setup() {
     source "$stage/src/lib.sh"
     copy_colab_files "$stage/src" "$stage/app" required
     bash "$stage/app/setup.sh" --help >"$stage/help"
-    grep -q -- '--manager-status' "$stage/help" || {
-        echo '下载的版本缺少后台管理功能，请稍后重试 / Missing background manager. Retry later.' >&2
+    if ! grep -q -- '--manager-status' "$stage/help" || ! grep -q -- '--panel' "$stage/app/telegram_manager.py"; then
+        echo '下载的版本缺少管理面板，请稍后重试 / Missing control panel. Retry later.' >&2
         return 1
-    }
+    fi
     touch "$stage/app/.managed"
     chmod 755 "$stage/app" "$stage/app"/*.sh
     chmod 644 "$stage/app"/*.py "$stage/app/README.md"
@@ -66,7 +66,7 @@ install_colab_setup() {
         *":$bin:"*) ;;
         *) printf 'export PATH=%q:"$PATH"\n' "$bin" ;;
     esac
-    printf '%s\n' 'colab-setup --manager-setup --background' 'colab-setup --help'
+    printf '%s\n' '输入以下命令打开控制台 / Open the control panel' 'colab-setup'
 }
 
 install_colab_setup

@@ -32,13 +32,26 @@ curl -fsSL https://raw.githubusercontent.com/doubleDimple/shell-tools/master/goo
 - 首次使用的 Ubuntu / Debian 如果缺少依赖，运行 `sudo apt-get update && sudo apt-get install -y ca-certificates curl tar python3 python3-venv openssh-client` 再安装。已用 root 登录时省略两处 `sudo`。
 - 安装不会登录 Google 或申请 GPU。后续绑定、启动和查看状态请使用同一个 VPS 用户。
 
-#### 第 2 步　检查命令（可选）
+#### 第 2 步　打开控制台
 
 ```bash
-colab-setup --help
+colab-setup
 ```
 
-在帮助里看到 `--manager-status` 就说明已安装支持后台管理的版本。
+以后只需记住这一条命令。输入编号或按 ↑ ↓ 选择，回车确认，按 `q` 返回。普通终端使用数字菜单。打开面板时只查看本机的管理机器人状态，无需登录 Google，也不会开 GPU。
+
+| 编号 | 菜单 | 能做什么 |
+|---|---|---|
+| 1 | 管理机器人 | 绑定、后台启动、查看状态和日志、重启或停止 VPS 上的管理机器人 |
+| 2 | 聊天机器人 | 配置 Telegram 权限、沿用已有权限或换模型，选择运行方式和 Drive 备份 |
+| 3 | 会话管理 | 选择 GPU 开机、连接已有机器或关机 |
+| 4 | Hermes | 选择智能体和模型 |
+| 5 | Google Drive | 启用自动备份、立即备份或恢复缺少的文件 |
+| 6 | 算力用量 | 查看会话、余额和用量 |
+| 7 / 8 | 普通模型 / colab-code | 给已有机器安装模型，或编辑当前项目 |
+| 9 | 退出 | 关闭控制台，已在后台运行的管理机器人继续工作 |
+
+需要直接执行命令时，运行 `colab-setup --help` 查看速查表。
 
 #### 第 3 步　创建专用的 Telegram 管理机器人
 
@@ -52,15 +65,19 @@ cat ~/.config/google-colab/cloud-project
 
 #### 第 4 步　在 VPS 绑定并启动管理机器人
 
-在普通 SSH 终端直接执行。默认中文，需要中英双语菜单时加 `--telegram-lang both`，仅需英文时加 `--lang en`。
+1. 在控制台选 **1 管理机器人 → 1 绑定并后台启动**，选择手机菜单语言（中文、English 或中文 + English）。首次启动会安装官方 Colab CLI。
+2. 依次输入管理机器人 Token（输入时隐藏）、个人数字 ID 和 Google Cloud 项目 ID。项目留空且没有默认值时，仍能查会话、余额和关机，开机前需修改绑定并填入项目。
+3. 终端出现 Google 登录网址时，复制这次生成的完整链接，在手机或电脑的**浏览器**里打开，用有 Colab 权益的账号同意授权。
+4. 复制授权完成后网页显示的**一次性授权码**，只粘贴到 VPS 的授权码输入框，按回车。输入时不会显示字符。不要把授权码发到聊天里。
+5. 看到「管理机器人已转入后台」后，按回车返回菜单。按 `q` 逐级退出，即可断开 SSH、关闭 Mac。绑定本身不会开 GPU。
+
+如果误把登录网址粘回终端，新版会提示重新输入。遇到 `InvalidGrantError` 或授权码已失效，按提示回车获取新链接，重新在浏览器授权即可。旧版已退回命令行时，先按第 1 步更新，再从控制台重新启动绑定。
+
+也可以用快捷命令直接绑定。加 `--telegram-lang both` 可启用双语管理菜单。
 
 ```bash
 colab-setup --manager-setup --background
 ```
-
-首次启动会安装官方 Colab CLI。按顺序输入管理机器人 Token（输入时不回显）、个人数字 ID 和 Google Cloud 项目 ID。项目留空且没有默认值时，仍能查会话、余额和关机，开机前需重新绑定并填入项目。
-
-按提示用手机或电脑浏览器打开 Google 授权链接，授权码只粘贴回 VPS 终端。看到「管理机器人已转入后台」并回到命令提示符后即可断开 SSH、关闭 Mac。**绑定本身不会开机。** 若已绑定，直接用第 6 步的启动命令。
 
 #### 第 5 步　在手机上使用管理菜单
 
@@ -77,7 +94,9 @@ colab-setup --manager-setup --background
 
 #### 第 6 步　查看状态、停止或重启
 
-按需执行其中一条。**停止管理进程不会关闭 GPU**，需要释放算力时先用手机菜单关机。
+运行 `colab-setup`，选 **1 管理机器人**。已绑定时可沿用配置后台启动。运行中可查看日志、重启或停止，重启和停止都要再次确认。**停止管理进程不会关闭 GPU**，需要释放算力时先备份，再用手机菜单关机。
+
+也可以按需执行以下命令。
 
 ```bash
 # 查看管理进程是否在运行
@@ -93,13 +112,15 @@ colab-setup --manager --background
 tail -n 50 ~/.config/google-colab/manager.log
 ```
 
-- **更新**　重新执行第 1 步，然后先停止管理进程，再用 `colab-setup --manager --background` 启动新版。旧版如果仍在前台运行，可在原终端按 `Ctrl+C` 停止。
-- **改绑定**　先停止管理进程，再执行 `colab-setup --manager-setup --background`。令牌和管理员 ID 保存在 `~/.config/google-colab/manager.json`（权限 `600`），不会同步到 Colab 或 Drive。
-- **VPS 重启后**　用 `colab-setup --manager --background` 重新启动。没有可用系统钥匙串时可能需要再次授权 Google。省略 `--background` 可在前台观察输出。
+- **更新**　重新执行第 1 步，然后打开新控制台，选择「管理机器人 → 重启管理机器人」。若旧版仍在前台且无法通过菜单停止，可在原终端按 `Ctrl+C` 停止，再从面板启动。
+- **改绑定**　先停止管理进程，再选「修改绑定并后台启动」。令牌和管理员 ID 保存在 `~/.config/google-colab/manager.json`（权限 `600`），不会同步到 Colab 或 Drive。
+- **VPS 重启后**　选「沿用配置后台启动」。没有可用系统钥匙串时可能需要再次授权 Google。
 
 #### 在 VPS 上配置 Hermes 聊天机器人（可选）
 
-**管理菜单开机仅分配 GPU。** 还需要 AI 聊天时，在 VPS 上使用管理机器人返回的会话名，选择模型并输入另一枚聊天机器人 Token。下面以已开机的 `a100` 为例。有 Colab 后台执行权益时，可用以下命令让 Colab 内核运行聊天网关。
+**管理菜单开机仅分配 GPU。** 还需要 AI 聊天时，在 VPS 上运行 `colab-setup`，选 **2 聊天机器人 → 首次绑定或修改权限**，选择运行方式和 Drive 备份，再按提示选择会话、模型和配置另一枚聊天机器人 Token。已有配置时可选「沿用已有权限启动」或「切换模型」，这两项只使用已有机器。
+
+下面以已开机的 `a100` 为例。有 Colab 后台执行权益时，也可用以下命令让 Colab 内核运行聊天网关。
 
 ```bash
 colab-setup --session a100 --telegram-setup --drive --background-execution --telegram-lang both
@@ -144,7 +165,7 @@ colab-setup --session l4 --telegram-setup  # 设置机器人权限并启动
 | G4 | `colab-setup --gpu G4 --drive` | `colab-setup --session g4 --drive` |
 | H100 | `colab-setup --gpu H100 --drive` | `colab-setup --session h100 --drive` |
 
-用 `colab sessions` 查看会话名。`--session` 和 `--gpu` 二选一。喜欢菜单操作时，运行 `colab-setup`，选择「会话管理」。有机器在运行时按 `n` 新开，再选 GPU。要同时启动智能体并备份，选择「Hermes + Google Drive」。
+用 `colab sessions` 查看会话名。`--session` 和 `--gpu` 二选一。喜欢菜单操作时，运行 `colab-setup`，选择「会话管理」。有机器在运行时按 `n` 新开，再选 GPU。要同时启动智能体并备份，选择「Google Drive → 启动 Hermes」。
 
 **从 A100 换到 H100** 时，如果使用命名智能体，备份和启动时都加上相同的 `--profile` 参数，例如 `--profile coder`。
 
@@ -221,7 +242,7 @@ bash google-colab/setup.sh --hermes --no-launch
 
 **已经在 GPU 的 SSH 窗口里**，在有脚本的目录中运行 `bash setup.sh --hermes` 或 `bash hermes.sh`。从外部电脑启动遇到 HTTP 429，说明已有 SSH 占用连接。可以在已有窗口执行脚本打印的解包命令，或退出旧连接后重试。脚本不会强行断开旧连接。
 
-新机器选择 Hermes 时只安装智能体所需的组件。想加装 `chat`、`colab-code` 和测速工具，可以回到控制台选择「给运行中的机器安装模型」。
+新机器选择 Hermes 时只安装智能体所需的组件。想加装 `chat`、`colab-code` 和测速工具，可以回到控制台选择「普通模型」。
 
 安装后可在 GPU 上重新进入。用 `hermes profile list` 查看已有智能体，`hermes -p coder --cli` 打开名叫 `coder` 的智能体。使用默认智能体时执行以下命令。如果命令暂时不在 PATH 中，可用 `~/.local/bin/hermes`。
 
@@ -541,11 +562,12 @@ bash <(curl -fsSL https://raw.githubusercontent.com/doubleDimple/shell-tools/mas
 bash google-colab/setup.sh
 ```
 
-脚本先看自己跑在哪。在 Colab GPU 上（Linux，有 `/content`，并且有显卡或 Colab 的标记）直接打开配置界面。在 Mac 或其他电脑上，也是同一个界面，配置写到正在运行的 GPU 上。带 `--gpu`、`--model` 或 `--all` 时跳过界面，按参数安装。
+脚本会根据运行位置打开相应菜单。带 `--gpu`、`--model` 或 `--all` 时跳过主菜单，按参数安装。
 
-界面用方向键或 j/k 移动，回车确认，`q` 取消。第一项启用 Hermes，第二项设置 Telegram 权限并启动。没有运行中的机器时先选择 GPU。只需聊天和编程时，选「会话管理」开机，或给已有机器安装模型。
+- **Mac 或 VPS**　打开[控制台](#在-vps-上安装和运行-colab-setup)，选 1 管理机器人，选 2 配置聊天机器人，选 3 管理 GPU，选 4 启用 Hermes。
+- **Colab 虚拟机内**　直接打开本机配置菜单，选 1 启用 Hermes，选 2 设置 Telegram 权限并启动。
 
-外面的电脑上，没有 `colab` 命令会自动安装到 `~/.local/bin/colab`。已经安装了就检查是否登录；没登录就走 Colab 自己的授权：终端里给出链接，用浏览器登录后把授权码粘贴回来。
+界面支持数字或方向键选择，回车确认，`q` 取消。外部电脑首次执行需要访问 Colab 的操作时，脚本会检查 CLI 和登录状态。按需安装 `colab` 到 `~/.local/bin/colab`，在浏览器里打开终端显示的登录网址，再将网页给出的授权码粘贴回终端。
 
 配置界面默认是中文。`--lang en` 改成英文。
 

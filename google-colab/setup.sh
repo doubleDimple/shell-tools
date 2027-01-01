@@ -87,7 +87,7 @@ usage() {
     cat <<EOF
 colab-setup  ·  Google Colab / Hermes / Telegram
 
-  colab-setup             $(localize '打开控制台' 'Open the menu')
+  colab-setup             $(localize '打开控制台 · 选 1 管理机器人，选 2 聊天机器人，选 3 管理 GPU' 'Open the control panel · 1 manager bot, 2 chat bot, 3 GPU sessions')
   colab-setup --help      $(localize '查看命令速查表' 'Show this guide')
   colab sessions          $(localize '查看运行中的会话' 'List running VMs')
   colab usage             $(localize '查看余额和用量' 'Check usage')
@@ -471,7 +471,7 @@ choose_gpu() {
         3) GPU=A100; HIGH_MEM=1 ;;
         4) GPU=G4 ;;
         5) GPU=H100 ;;
-        *) exit 0 ;;
+        *) if [[ "${1:-}" == menu ]]; then return 1; fi; exit 0 ;;
     esac
     VRAM=$(gpu_vram "$GPU")
 }
@@ -730,7 +730,7 @@ wizard_choose() {
 # 先选择机器，未登记的会话只在选中后写入本机。
 select_session() {
     local i sel labels=() indexes=()
-    load_session_lines || return 1
+    if [[ "${1:-}" != loaded ]]; then load_session_lines || return 1; fi
     for i in "${!SESS_NAMES[@]}"; do
         [[ -z "$SESSION_ARG" || "${SESS_NAMES[$i]}" == "$SESSION_ARG" || "${SESS_IDS[$i]}" == "$SESSION_ARG" ]] || continue
         if [[ "$HERMES" == 1 && "${SESS_HW[$i]}" == CPU ]]; then
@@ -935,83 +935,132 @@ run_hermes() {
     return "$status"
 }
 
-# 同一份菜单适用于已登录的 GPU 和外部电脑。没有机器时，选择 GPU 后继续同一流程。
+# 先选聊天机器人的操作及运行方式。用户取消时不要登录或触碰云端。
+chat_menu() {
+    local action mode save
+    action=$(wizard_choose "$(localize 'Telegram 聊天机器人' 'Telegram chat bot')" \
+        "$(localize 'Hermes 和模型运行在 GPU 上。请使用独立的聊天机器人令牌。' 'Hermes runs on the GPU. Use a separate chat bot token.')" \
+        "$(localize '首次绑定或修改权限 · 选择模型' 'Set up or edit access · choose a model')" \
+        "$(localize '沿用已有权限启动' 'Start with saved access')" \
+        "$(localize '切换模型 · 保留权限' 'Switch model · keep access')")
+    case "$action" in
+        0) TELEGRAM_SETUP=1; HERMES_CHOOSE=1 ;;
+        1) ;;
+        2) CHOOSE_MODEL=1 ;;
+        *) return 1 ;;
+    esac
+    mode=$(wizard_choose "$(localize '聊天机器人运行方式' 'Chat bot run mode')" \
+        "$(localize 'GPU 持续计费，Colab 仍可能提前回收机器。' 'Billing continues. Colab can reclaim the VM early.')" \
+        "$(localize '内核后台执行 · Ultra / Pro+' 'Background kernel · Ultra / Pro+')" \
+        "$(localize '前台连接 · 保留终端' 'Foreground · keep terminal open')" \
+        "$(localize '虚拟机后台进程 · 内核可能空闲' 'VM background process · kernel may be idle')")
+    case "$mode" in
+        0) BACKGROUND_EXECUTION=1 ;;
+        1) FOREGROUND=1 ;;
+        2) ;;
+        *) return 1 ;;
+    esac
+    save=$(wizard_choose "Google Drive" \
+        "$(localize '挂载后，虚拟机中的程序可访问网盘文件。' 'Programs on the VM can access mounted Drive files.')" \
+        "$(localize '恢复智能体并自动备份' 'Restore agent and enable auto-save')" \
+        "$(localize '跳过 Google Drive' 'Skip Google Drive')")
+    case "$save" in
+        0) DRIVE=--drive ;;
+        1) ;;
+        *) return 1 ;;
+    esac
+    TELEGRAM=1
+}
+
+# 控制台先读本机状态，只在明确选择云端操作后准备 Colab。
 setup_menu() {
-    local where="$1" sel desc count drive_index items=()
+    local where="$1" sel desc action status items=()
     while true; do
-        HERMES=0
-        TELEGRAM=0
-        TELEGRAM_SETUP=0
-        DRIVE=""
-        items=()
+        HERMES=0 HERMES_CHOOSE=0 CHOOSE_MODEL=0
+        TELEGRAM=0 TELEGRAM_SETUP=0 BACKGROUND_EXECUTION=0 FOREGROUND=0 DRIVE=""
         if [[ "$where" == local ]]; then
             desc=$(localize '当前在 Colab 虚拟机内 · 工作目录 /content' 'On the Colab VM · workspace /content')
+            items=("$(localize '启用 Hermes · 选择智能体和模型' 'Start Hermes · choose agent and model')"
+                   "$(localize 'Telegram · 设置管理员、问答用户和群' 'Telegram · admin, chat users and groups')"
+                   "$(localize '安装或切换聊天模型' 'Install or switch chat models')"
+                   "$(localize '普通聊天' 'Chat with the model')"
+                   "$(localize 'Hermes + Google Drive · 恢复并自动备份' 'Hermes + Google Drive · restore and auto-save')")
         else
-            load_session_lines
-            count=${#SESS_NAMES[@]}
-            desc=$(localize "运行中 $count 台 · Hermes 和模型都装在 GPU 上" \
-                            "$count running · Hermes and models run on the GPU")
+            status=$(python3 "$DIR/telegram_manager.py" --summary --lang "$UI_LANG") || status="?"
+            desc=$(localize "管理机器人  ·  $status" "Manager bot  ·  $status")
+            items=("$(localize '管理机器人     绑定、启停、日志' 'Manager bot      Bind, start, stop, logs')"
+                   "$(localize '聊天机器人     Telegram 权限、启动、换模型' 'Chat bot         Telegram access, launch, model')"
+                   "$(localize '会话管理       GPU 开机、连接、关机' 'Sessions         Start, connect or stop a GPU')"
+                   "$(localize 'Hermes         选择智能体和模型' 'Hermes           Choose agent and model')"
+                   "$(localize 'Google Drive   自动备份、手动备份、恢复' 'Google Drive     Auto-save, back up, restore')"
+                   "$(localize '算力用量       运行中的会话、余额和消耗' 'Usage            Sessions, balance and rate')"
+                   "$(localize '普通模型       给运行中的机器安装模型' 'Models           Install on a running VM')"
+                   "$(localize 'colab-code     编辑当前项目' 'colab-code       Edit this project')")
         fi
-        items+=("$(localize '启用 Hermes · 选择智能体和模型' 'Start Hermes · choose agent and model')"
-                "$(localize 'Telegram · 设置管理员、问答用户和群' 'Telegram · admin, chat users and groups')")
-        if [[ "$where" == local ]]; then
-            items+=("$(localize '安装或切换聊天模型' 'Install or switch chat models')"
-                    "$(localize '普通聊天' 'Chat with the model')")
-        else
-            items+=("$(localize '会话管理 · 开机、连接、关机' 'Manage sessions · open, connect, stop')"
-                    "$(localize '给运行中的机器安装模型' 'Install models on a running VM')"
-                    "$(localize '查看会话和用量' 'Sessions and usage')"
-                    "$(localize '用 colab-code 编辑当前项目' 'Edit this project with colab-code')")
-        fi
-        drive_index=${#items[@]}
-        items+=("$(localize 'Hermes + Google Drive · 恢复并自动备份' 'Hermes + Google Drive · restore and auto-save')"
-                "$(localize '退出' 'Quit')")
-        sel=$(wizard_choose "$(localize '控制台' 'Control panel')" "$desc" "${items[@]}")
-        if [[ "$sel" == "$drive_index" ]]; then
-            DRIVE=--drive
-            sel=0
-        elif (( sel < 0 || sel > drive_index )); then
-            exit 0
-        fi
-        case "$sel" in
-            0|1)
-                HERMES=1
-                HERMES_CHOOSE=1
-                if [[ "$sel" == 1 ]]; then TELEGRAM=1; TELEGRAM_SETUP=1; fi
-                if [[ "$where" == local ]]; then
-                    run_hermes
-                elif [[ "$count" -eq 0 ]]; then
-                    choose_gpu
-                    GPU_SET=1
-                    return 0
-                elif select_session; then
-                    run_hermes
-                    exit 0
-                fi
+        sel=$(wizard_choose "$(localize '控制台' 'Control panel')" "$desc" "${items[@]}" "$(localize '退出' 'Quit')")
+        case "$where:$sel" in
+            outside:0)
+                python3 "$DIR/telegram_manager.py" --panel --lang "$UI_LANG" && continue
                 ;;
-            2)
-                if [[ "$where" == local ]]; then
-                    exec bash "$DIR/remote-init.sh" --lang "$UI_LANG"
-                fi
+            outside:1)
+                chat_menu || continue
+                HERMES=1
+                ;;
+            outside:2)
                 LANG_SET=1
                 return 0
                 ;;
-            3)
-                if [[ "$where" == local ]]; then
-                    if [[ -x /usr/local/bin/chat ]]; then exec /usr/local/bin/chat; fi
-                    err "$(localize '请先安装聊天模型' 'Install a chat model first')"
-                elif select_session; then
+            outside:3|local:0) HERMES=1 HERMES_CHOOSE=1 ;;
+            outside:4)
+                action=$(wizard_choose "Google Drive" \
+                    "$(localize '备份与恢复操作只使用已有机器。' 'Manual backup and restore use existing VMs only.')" \
+                    "$(localize '启动 Hermes · 恢复并自动备份' 'Start Hermes · restore and auto-save')" \
+                    "$(localize '立即备份智能体' 'Back up the agent now')" \
+                    "$(localize '恢复缺少的文件' 'Restore missing files')")
+                case "$action" in
+                    0) DRIVE=--drive ;;
+                    1) DRIVE=--drive-backup ;;
+                    2) DRIVE=--drive-restore ;;
+                    *) continue ;;
+                esac
+                HERMES=1 HERMES_CHOOSE=1
+                ;;
+            outside:5)
+                prepare_colab
+                "$COLAB_BIN" sessions && "$COLAB_BIN" usage || warn "$(localize '无法查询用量' 'Could not query usage')"
+                ;;
+            outside:6)
+                prepare_colab
+                if select_session; then
                     bash "$DIR/init.sh" --session "$SESSION" --lang "$UI_LANG"
                 fi
                 ;;
-            4)
-                "$COLAB_BIN" sessions
-                "$COLAB_BIN" usage
+            outside:7) exec bash "$DIR/code.sh" ;;
+            local:1) HERMES=1 HERMES_CHOOSE=1 TELEGRAM=1 TELEGRAM_SETUP=1 ;;
+            local:2) exec bash "$DIR/remote-init.sh" --lang "$UI_LANG" ;;
+            local:3)
+                if [[ -x /usr/local/bin/chat ]]; then exec /usr/local/bin/chat; fi
+                err "$(localize '请先安装聊天模型' 'Install a chat model first')"
                 ;;
-            5) exec bash "$DIR/code.sh" ;;
+            local:4) HERMES=1 HERMES_CHOOSE=1 DRIVE=--drive ;;
             *) exit 0 ;;
         esac
-        read -r -p "$(localize '按回车返回菜单 ' 'Press Enter to return ')" _
+        if [[ "$HERMES" == 1 ]]; then
+            if [[ "$where" == local ]]; then run_hermes; fi
+            prepare_colab
+            if ! load_session_lines; then
+                err "$(localize '无法读取会话，未申请机器。' 'Could not list VMs. No allocation attempted.')"
+            elif [[ ${#SESS_NAMES[@]} -eq 0 && "$DRIVE" != --drive-* && ( "$TELEGRAM" == 0 || "$TELEGRAM_SETUP" == 1 ) ]]; then
+                choose_gpu menu || continue
+                GPU_SET=1
+                return 0
+            elif select_session loaded; then
+                SESSION_ARG=$SESSION
+                run_hermes
+                exit 0
+            fi
+        fi
+        read -r -p "$(localize '按回车返回菜单 ' 'Press Enter to return ')" _ || exit 0
     done
 }
 
@@ -1076,8 +1125,10 @@ if [[ "$HERMES" == 1 && "$GPU_SET" == 0 ]]; then
 fi
 
 if [[ -t 0 && "$GPU_SET" == 0 && -z "$MODEL_ARG" && "$INSTALL_ALL" == 0 ]]; then
-    prepare_colab
     setup_menu outside
+elif [[ ! -t 0 && "$GPU_SET" == 0 && -z "$MODEL_ARG" && "$INSTALL_ALL" == 0 ]]; then
+    usage
+    exit 0
 fi
 if [[ "$HERMES" == 0 && -t 0 && "$LANG_SET" == 0 ]]; then
     prepare_colab

@@ -24,9 +24,11 @@ chmod +x "$tmp/curl"
 archive
 cmd="$HOME/.local/bin/colab-setup"
 app="$HOME/.local/share/colab-setup/app"
-bash <install.sh
+bash <install.sh >"$tmp/installed"
+grep -Fxq 'colab-setup' "$tmp/installed"
 [[ -L "$cmd" && "$(readlink "$cmd")" == "$app/setup.sh" ]]
 "$cmd" --help >"$tmp/help"
+grep -Fq '选 1 管理机器人' "$tmp/help"
 grep -Fq -- '--manager-setup --background' "$tmp/help"
 grep -Fq -- '--manager-status' "$tmp/help"
 [[ -s "$app/telegram_manager.py" ]]
@@ -44,6 +46,13 @@ COLAB_SETUP_PREFIX="$tmp/system" bash <install.sh
 PATH="$tmp/system/bin:$PATH" colab-setup --help | cmp - "$tmp/help"
 rm "$cmd"
 ln -s "$app/setup.sh" "$cmd"
+mv "$source_dir/telegram_manager.py" "$tmp/manager.py"
+echo '# stale version' > "$source_dir/telegram_manager.py"
+archive
+if bash <install.sh >"$tmp/log" 2>&1; then exit 1; fi
+grep -Fq 'Missing control panel' "$tmp/log"
+cmp "$tmp/manager.py" "$app/telegram_manager.py"
+mv "$tmp/manager.py" "$source_dir/telegram_manager.py"
 rm "$source_dir/kernel_gateway.py"
 archive
 if bash <install.sh >"$tmp/log" 2>&1; then exit 1; fi

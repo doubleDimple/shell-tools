@@ -19,7 +19,7 @@ def choose(title, description, items, lang="zh"):
     """返回选中项下标。取消或输入结束返回 -1。菜单输出与结果分开。"""
     if not items:
         return -1
-    hint = "↑↓ Move   Enter Select   q Back" if lang == "en" else "↑↓ 移动   回车确认   q 返回"
+    hint = "↑↓ or number   Enter select   q back" if lang == "en" else "↑↓ 或数字选择   回车确认   q 返回"
 
     def draw(screen):
         try:
@@ -49,6 +49,7 @@ def choose(title, description, items, lang="zh"):
             for row, text in enumerate(detail, 1):
                 line(row, text, curses.A_DIM)
             top = len(detail) + 2
+            line(top - 1, "─" * min(width - 4, 64), curses.A_DIM)
             size = height - top - 2
             first = max(0, min(index - size // 2, len(items) - size))
             for row, item in enumerate(items[first : first + size], first):
@@ -98,7 +99,10 @@ def choose(title, description, items, lang="zh"):
         except curses.error:
             pass
 
-    print(f"\nColab  /  {title}\n{description}", file=sys.stderr)
+    print(f"\nColab  /  {title}", file=sys.stderr)
+    if description:
+        print(description, file=sys.stderr)
+    print("─" * 40, file=sys.stderr)
     for i, name in enumerate(items, 1):
         print(f"  {i:2}  {name}", file=sys.stderr)
     while True:

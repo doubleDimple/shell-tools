@@ -97,6 +97,57 @@ def save_config(config):
     os.replace(tmp.name, CONFIG)
 
 
+def check_google_login(backend, lang):
+    """只在首次连接期间引导 CLI 读授权码。链接生成、换取凭据和保存均由 CLI 完成。"""
+    from colab_cli import auth
+    from oauthlib.oauth2 import InvalidGrantError
+
+    def tr(zh, en):
+        return localized(lang, zh, en)
+
+    original = vars(auth).get("input")
+
+    def read_code(prompt):
+        if "authorization code" not in prompt.lower():
+            return (original or input)(prompt)
+        if not sys.stdin.isatty():
+            raise SystemExit(tr("请在 VPS 交互终端完成 Google 授权。", "Sign in from an interactive terminal."))
+        print(tr("用浏览器打开上面的链接，授权后复制网页显示的授权码。",
+                 "Open the link in a browser, approve access and copy the code shown on the page."))
+        while True:
+            code = getpass.getpass(tr("粘贴 Google 授权码（输入隐藏，q 取消） > ",
+                                      "Paste the Google authorization code (hidden, q to cancel) > ")).strip()
+            if code.lower() == "q":
+                raise SystemExit(tr("已取消授权。", "Sign-in cancelled."))
+            if re.search(r"https?://|accounts\.google\.com", code, re.IGNORECASE):
+                print(tr("你粘贴了网址。请在浏览器里打开它，再把网页给出的授权码粘到这里。",
+                         "That is a URL. Open it in a browser, then paste the code displayed after approval."))
+            elif not code or any(c.isspace() for c in code):
+                print(tr("请只粘贴一行授权码。", "Paste only the code on one line."))
+            else:
+                return code
+
+    # CLI 0.8.1 在 auth 模块内调用 input()。限定在该模块和启动线程，避免改全局 input。
+    auth.input = read_code
+    try:
+        while True:
+            try:
+                backend.sessions()
+                return
+            except InvalidGrantError:
+                if not sys.stdin.isatty():
+                    raise SystemExit(tr("Google 授权失败，请在终端重新授权。", "Sign in again in a terminal.")) from None
+                retry = input(tr("授权码无效、已使用或已过期。按回车获取新链接，q 取消 > ",
+                                 "Invalid, used or expired code. Enter for a new link, q to cancel > "))
+                if retry.strip().lower() == "q":
+                    raise SystemExit(tr("已取消授权。", "Sign-in cancelled.")) from None
+    finally:
+        if original is None:
+            del auth.input
+        else:
+            auth.input = original
+
+
 @dataclass(frozen=True)
 class Machine:
     name: str
@@ -399,19 +450,16 @@ def control_manager(lock, stop):
     except BlockingIOError:
         pass
     else:
-        print("管理机器人未运行 / Manager is not running.")
-        return
+        return "stopped"
     try:
         fd = os.open(CONFIG.with_suffix(".fifo"), os.O_WRONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
     except OSError:
-        print("管理进程正在启动或为旧版，请查看原终端 / Manager starting or running an older version.")
-        return
+        return "busy"
     try:
         if not stat.S_ISFIFO(os.fstat(fd).st_mode):
             raise SystemExit("管理通道异常 / Invalid manager control pipe.")
         if not stop:
-            print("管理机器人正在运行 / Manager is running.")
-            return
+            return "running"
         os.write(fd, b"q")
     finally:
         os.close(fd)
@@ -421,9 +469,91 @@ def control_manager(lock, stop):
         except BlockingIOError:
             time.sleep(0.1)
         else:
-            print("管理机器人已停止，未关闭 GPU / Manager stopped. GPU unchanged.")
+            return "ended"
+    return "stopping"
+
+
+STATUS = {
+    "unbound": ("未绑定", "Not configured"),
+    "stopped": ("已绑定 · 未运行", "Configured · Stopped"),
+    "running": ("运行中", "Running"),
+    "busy": ("正在启动或旧版进程占用", "Starting or running an older version"),
+}
+
+
+def manager_state():
+    """打开面板只检查本机锁和控制管道，不读取令牌或访问网络。"""
+    try:
+        with CONFIG.with_suffix(".lock").open("r") as lock:
+            state = control_manager(lock, False)
+    except FileNotFoundError:
+        state = "stopped"
+    return "unbound" if state == "stopped" and not CONFIG.is_file() else state
+
+
+def manager_panel(lang):
+    from collections import deque
+
+    from menu import choose
+
+    def tr(zh, en):
+        return localized(lang, zh, en)
+
+    def launch(*flags):
+        # 复用命令行安装、授权和进程管理流程。UI 语言不覆盖管理机器人保存的语言。
+        return subprocess.run(["bash", str(Path(__file__).with_name("setup.sh")), *flags],
+                              env=dict(os.environ, UI_LANG=lang), check=False).returncode == 0
+
+    title = tr("Telegram 管理机器人", "Telegram manager")
+    while True:
+        state = manager_state()
+        info = tr(*STATUS[state]) + "  ·  " + tr("仅管理员私聊 /menu", "Admin DM only · /menu")
+        options = []
+        if state == "unbound":
+            options.append(("bind", tr("绑定并后台启动", "Bind and start in background")))
+        elif state == "stopped":
+            options.extend([("start", tr("沿用配置后台启动", "Start with saved settings")),
+                            ("bind", tr("修改绑定并后台启动", "Reconfigure and start"))])
+        options.extend([("refresh", tr("刷新状态", "Refresh status")),
+                        ("logs", tr("查看最近 30 行日志", "Show last 30 log lines"))])
+        if state == "running":
+            info += "\n" + tr("修改绑定前请先停止管理机器人。", "Stop the manager before reconfiguring it.")
+            options.extend([("restart", tr("重启管理机器人", "Restart manager")),
+                            ("stop", tr("停止管理机器人", "Stop manager"))])
+        options.append(("back", tr("返回控制台", "Back to control panel")))
+        index = choose(title, info, [label for _, label in options], lang)
+        if index < 0 or options[index][0] == "back":
             return
-    print("正在等待当前操作结束，请稍后查看状态 / Stopping after the current operation. Check status later.")
+        action, label = options[index]
+        if action == "refresh":
+            continue
+        if action == "logs":
+            log = CONFIG.with_suffix(".log")
+            if log.is_file() and not log.is_symlink():
+                with log.open(encoding="utf-8", errors="replace") as handle:
+                    for line in deque(handle, 30):
+                        print("".join(c for c in line if c.isprintable()))
+            else:
+                print(tr("暂无后台日志。", "No background log yet."))
+        elif action == "bind":
+            choice = choose(tr("管理菜单语言", "Manager language"),
+                            tr("请准备专用机器人 Token 和个人数字 ID。绑定不会开机。",
+                               "Have a dedicated bot token and your user ID ready. No GPU will start."),
+                            ["中文", "English", "中文 + English"], lang)
+            if choice < 0:
+                continue
+            launch("--manager-setup", "--background", "--telegram-lang", LANGUAGES[choice])
+        elif action == "start":
+            launch("--manager", "--background")
+        elif action in ("stop", "restart"):
+            confirmed = choose(label, tr("手机管理菜单会中断，GPU 和聊天机器人不受影响。",
+                                         "This interrupts the menu only. GPUs and chat bots stay running."),
+                               [tr("取消", "Cancel"), tr("确认", "Confirm")], lang)
+            if confirmed != 1:
+                continue
+            if launch("--manager-stop") and action == "restart" and manager_state() == "stopped":
+                launch("--manager", "--background")
+        input(tr("按回车返回管理菜单 ", "Press Enter to return to the manager menu "))
 
 
 def main():
@@ -432,18 +562,32 @@ def main():
     mode.add_argument("--setup", action="store_true")
     mode.add_argument("--status", action="store_true")
     mode.add_argument("--stop", action="store_true")
+    mode.add_argument("--panel", action="store_true")
+    mode.add_argument("--summary", action="store_true")
     parser.add_argument("--background", action="store_true")
     parser.add_argument("--ready-fd", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--lang", choices=("zh", "en"), default="zh")
     parser.add_argument("--telegram-lang", choices=LANGUAGES)
     args = parser.parse_args()
     os.umask(0o077)
+    if args.summary:
+        return print(localized(args.lang, *STATUS[manager_state()]))
+    if args.panel:
+        return manager_panel(args.lang)
     CONFIG.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     if args.background and args.ready_fd is None:
         return launch_background()
     with CONFIG.with_suffix(".lock").open("a") as lock:
         if args.status or args.stop:
-            return control_manager(lock, args.stop)
+            outcome = control_manager(lock, args.stop)
+            print({
+                "stopped": "管理机器人未运行 / Manager is not running.",
+                "busy": "管理进程正在启动或为旧版，请查看原终端 / Manager starting or running an older version.",
+                "running": "管理机器人正在运行 / Manager is running.",
+                "ended": "管理机器人已停止，未关闭 GPU / Manager stopped. GPU unchanged.",
+                "stopping": "正在等待当前操作结束，请稍后查看状态 / Stopping after the current operation. Check status later.",
+            }[outcome])
+            return
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -457,7 +601,7 @@ def main():
 
         backend = Colab(state, project)
         print("检查 Google 登录 / Checking Google sign-in…", flush=True)
-        backend.sessions()
+        check_google_login(backend, args.lang)
         if args.setup:
             if project:
                 alloc.save_project(project)

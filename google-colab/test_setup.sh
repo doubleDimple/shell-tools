@@ -98,6 +98,7 @@ if [[ "${1##*/}" == menu.py || "$1" == - ]]; then exec "$REAL_PYTHON" "$@"; fi
 if [[ "${1##*/}" == telegram_manager.py ]]; then
     [[ -f "$1" ]] || exit 60
     shift
+    if [[ "$1" == --summary ]]; then echo 'unbound'; exit 0; fi
     echo "$*" >"$TMPDIR/manager"
     exit 0
 fi
@@ -171,6 +172,8 @@ check_status() {
 # 帮助必须离线可用，所有机型都有可单独复制的 Telegram 命令。
 check_status 0 --help
 cp "$tmp/log" "$tmp/help"
+check_status 0
+cmp "$tmp/help" "$tmp/log"
 check_status 0 -h
 cmp "$tmp/help" "$tmp/log"
 grep -Fxq '  colab-setup --gpu A100 --telegram-setup --drive' "$tmp/help"
@@ -337,6 +340,43 @@ for keys, connect in ((b"3\n0\n", False), (b"3\n\n", True)):
     assert ("attach" in actions) == connect and ("ssh" in actions) == connect, actions
     assert not {"stop", "new", "allocated", "upload"}.intersection(actions), actions
 assert (root / "connected").read_text().strip() == "l4"
+PY
+# 控制台打开、返回时不自动登录。模拟选择内核后台、模型和 Drive 操作。
+"$real_python" - <<'PY'
+import os, pty, subprocess
+from pathlib import Path
+root = Path(os.environ["TMPDIR"])
+vm = "[a100] local | Hardware: A100 | Shape: Standard | Variant: GPU\n"
+def panel(keys, sessions=vm):
+    (root / "actions").write_text("")
+    (root / "sessions").write_text(sessions)
+    (root / "received").write_text("")
+    master, slave = pty.openpty()
+    try:
+        os.write(master, keys)
+        run = subprocess.run(["bash", "setup.sh"], stdin=slave, capture_output=True, timeout=15,
+                             env={**os.environ, "MOUNTED": "1", "TERM": "dumb"})
+    finally:
+        os.close(slave)
+        os.close(master)
+    assert run.returncode == 0, (run.stdout, run.stderr)
+    actions = (root / "actions").read_text().splitlines()
+    assert not {"new", "allocated", "stop", "drivemount"}.intersection(actions), actions
+    return actions, (root / "received").read_text()
+
+for keys in (b"q\n", b"2\nq\nq\n", b"2\n1\nq\nq\n", b"2\n1\n1\nq\nq\n", b"5\nq\nq\n"):
+    assert panel(keys) == ([], "")
+actions, args = panel(b"2\n3\n1\n1\n")
+assert "--telegram --drive --foreground --gateway-stage prepare" in args and "--choose-model" in args, args
+assert "submit" in actions
+actions, args = panel(b"2\n2\n3\n2\n")
+assert args.strip() == "--lang zh --telegram", args
+actions, args = panel(b"5\n2\n")
+assert "--drive-backup" in args and "--telegram" not in args, args
+actions, args = panel(b"5\n3\n")
+assert "--drive-restore" in args, args
+for keys in (b"2\n2\n1\n1\n\nq\n", b"5\n2\n\nq\n", b"4\nq\nq\n"):
+    assert panel(keys, "")[1] == ""
 PY
 : >"$tmp/actions"
 web_a100='[?] gpu-a100-test | Hardware: A100 | Shape: Standard | Variant: GPU'

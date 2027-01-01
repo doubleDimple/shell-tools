@@ -41,9 +41,20 @@ def request(req, *args, **kwargs):
     return io.BytesIO(json.dumps({'ok':True, 'result':result}).encode())
 urllib.request.urlopen = request
 
+class InvalidGrantError(Exception):
+    pass
+
+auth = types.SimpleNamespace()
+sys.modules['colab_cli'] = types.SimpleNamespace(auth=auth)
+sys.modules['oauthlib.oauth2'] = types.SimpleNamespace(InvalidGrantError=InvalidGrantError)
+
 def sessions():
-    if os.environ.get('ASK_LOGIN') and input('Google login > ') != 'test-code':
-        raise ValueError('invalid login')
+    if os.environ.get('ASK_LOGIN'):
+        code = auth.input('Enter the authorization code: ')
+        if code == 'expired':
+            raise InvalidGrantError()
+        if code != 'test-code':
+            raise AssertionError("Unexpected code submitted")
     return []
 
 state = types.SimpleNamespace(client=types.SimpleNamespace(list_assignments=sessions),
@@ -79,16 +90,45 @@ class BackgroundTests(unittest.TestCase):
         return subprocess.run([*self.cmd, *args], env=self.env, stdin=subprocess.DEVNULL, capture_output=True,
                               text=True, timeout=10, check=False)
 
-    def bind_in_terminal(self):
+    def panel(self, keys, *args):
+        master, slave = pty.openpty()
+        try:
+            os.write(master, keys)
+            result = subprocess.run([*self.cmd, *args], env=dict(self.env, TERM="dumb"), stdin=slave,
+                                    capture_output=True, timeout=20, text=True, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stderr + result.stdout
+        finally:
+            os.close(slave)
+            os.close(master)
+
+    def bind_in_terminal(self, panel=False):
         terminal, slave = pty.openpty()
         try:
-            with subprocess.Popen([*self.cmd, "--manager-setup", "--background"], env=dict(self.env, ASK_LOGIN="1"),
+            args = [] if panel else ["--manager-setup", "--background"]
+            with subprocess.Popen([*self.cmd, *args], env=dict(self.env, ASK_LOGIN="1", TERM="dumb"),
                                   stdin=slave, stdout=slave, stderr=slave, start_new_session=True) as cmd:
                 os.close(slave)
                 output = b""
-                for prompt, reply in [(b"Bot token", b"33:fake-token"), ("管理员个人数字 ID".encode(), b"123"),
-                                      (b"Google Cloud", b""), (b"Google login", b"test-code"),
-                                      (b"running in background", None)]:
+                steps = []
+                if panel:
+                    steps += [("管理机器人  ·  未绑定".encode(), b"1"),
+                              ("绑定并后台启动".encode(), b"1"), ("管理菜单语言".encode(), b"3")]
+                steps.extend([
+                    (b"Bot token", b"33:fake-token"),
+                    ("管理员个人数字 ID".encode(), b"123"),
+                    (b"Google Cloud", b""),
+                    ("输入隐藏，q 取消".encode(), b"https://example.invalid/sign-in"),
+                    ("你粘贴了网址".encode(), None),
+                    ("输入隐藏，q 取消".encode(), b"expired"),
+                    ("按回车获取新链接".encode(), b""),
+                    ("输入隐藏，q 取消".encode(), b"test-code"),
+                    (b"running in background", None),
+                ])
+                if panel:
+                    steps += [("按回车返回管理菜单".encode(), b""),
+                              ("停止管理机器人".encode(), b"q"), ("Colab  /  控制台".encode(), b"q")]
+                for prompt, reply in steps:
                     while prompt not in output:
                         if not select.select([terminal], [], [], 10)[0]:
                             cmd.kill()
@@ -97,13 +137,57 @@ class BackgroundTests(unittest.TestCase):
                         if not chunk:
                             self.fail(f"Unexpected EOF before {prompt!r}")
                         output += chunk
-                    # The prompt has been printed, so getpass has already disabled echo.
+                    self.assertNotIn(b"fake-token", output)
+                    self.assertNotIn(b"test-code", output)
+                    self.assertNotIn(b"example.invalid", output)
+                    output = output.split(prompt, 1)[1]
                     if reply is not None:
                         os.write(terminal, reply + b"\n")
-                self.assertEqual(cmd.wait(5), 0)
+                # macOS 等待最后一屏写完才释放终端，等待子进程期间也要读完输出。
+                deadline = time.monotonic() + 8
+                while cmd.poll() is None and time.monotonic() < deadline:
+                    if select.select([terminal], [], [], 0.1)[0]:
+                        try:
+                            data = os.read(terminal, 4096)
+                        except OSError:
+                            break
+                        if not data:
+                            break
+                        output += data
+                if cmd.poll() is None and time.monotonic() >= deadline:
+                    cmd.kill()
+                self.assertEqual(cmd.wait(5), 0, output)
                 self.assertNotIn(b"fake-token", output)
         finally:
             os.close(terminal)
+
+    def test_panel_does_not_login_to_browse_or_cancel(self):
+        text = self.panel(b"1\n1\nq\nq\nq\n", "--lang", "en")
+        self.assertIn("Not configured", text)
+        self.assertIn("Manager language", text)
+        self.assertNotIn("Bot token", text)
+        self.assertNotIn("test-cli", text)
+        self.assertFalse((self.home / ".config").exists())
+        self.assertFalse((self.home / ".ssh").exists())
+
+    def test_panel_bind_logs_cancel_restart_stop_and_start(self):
+        self.bind_in_terminal(panel=True)
+        config = self.home / ".config/google-colab/manager.json"
+        self.assertEqual(json.loads(config.read_text())["lang"], "both")
+        log = self.panel(b"1\n2\n\n4\n1\nq\nq\n")
+        self.assertIn("Manager ready", log)
+        self.assertNotIn("fake-token", log)
+        self.assertIn("Manager is running", self.run_cli("--manager-status").stdout)
+        restart = self.panel(b"1\n3\n2\n\nq\nq\n")
+        self.assertIn("Manager stopped", restart)
+        self.assertIn("running in background", restart)
+        stop = self.panel(b"1\n4\n2\n\nq\nq\n")
+        self.assertIn("已绑定 · 未运行", stop)
+        self.assertIn("not running", self.run_cli("--manager-status").stdout)
+        start = self.panel(b"1\n1\n\nq\nq\n")
+        self.assertIn("running in background", start)
+        self.assertNotIn("Bot token", start)
+        self.assertFalse((self.home / ".ssh").exists())
 
     def test_background_survives_disconnect_and_stops_without_a_stale_pid(self):
         self.assertIn("not running", self.run_cli("--manager-status").stdout)
