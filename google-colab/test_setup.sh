@@ -184,8 +184,8 @@ grep -Fq '/idle 10' "$tmp/help"
 grep -Fq '默认连续空闲 10 分钟' "$tmp/help"
 grep -Fq '/idle off' "$tmp/help"
 grep -Fq '/lang both' "$tmp/help"
-grep -Fxq '  colab-setup --manager-setup' "$tmp/help"
-grep -Fxq '  colab-setup --manager' "$tmp/help"
+grep -Fxq '  colab-setup --manager-setup --background' "$tmp/help"
+grep -Fxq '  colab-setup --manager --background' "$tmp/help"
 grep -Fxq '  colab-setup --gpu A100 --telegram-setup --drive --background-execution --telegram-lang both' "$tmp/help"
 grep -Fq '/uptime off' "$tmp/help"
 grep -Fq '/uptime on' "$tmp/help"
@@ -214,9 +214,20 @@ check_status 2 --manager --telegram
 check_status 2 --manager --foreground
 check_status 2 --manager --session a100
 check_status 2 --manager --drive
+check_status 2 --manager --manager-stop
+check_status 2 --manager-status --background
+check_status 2 --manager-stop --telegram-lang both
+check_status 2 --background
+check_status 2 --telegram --background
+check_status 0 --manager-status
+grep -Fxq -- '--status --lang zh' "$tmp/manager"
+check_status 0 --manager-stop
+grep -Fxq -- '--stop --lang zh' "$tmp/manager"
 [[ ! -e "$tmp/actions" ]]
 check_status 0 --manager --lang en --telegram-lang both
 grep -Fxq -- '--lang en --telegram-lang both' "$tmp/manager"
+check_status 0 --manager --background
+grep -Fxq -- '--lang zh --background' "$tmp/manager"
 if grep -vx 'version' "$tmp/actions"; then exit 1; fi
 rm "$tmp/actions"
 

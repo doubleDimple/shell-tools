@@ -1,31 +1,37 @@
 #!/usr/bin/env bash
-# 在 VPS 当前用户下安装或更新 colab-setup。首次启动时再安装官方 CLI 和登录。
+# Linux root 安装到 /usr/local，普通用户安装到 ~/.local。登录配置始终按用户保存。
 set -euo pipefail
 umask 077
 
 install_colab_setup() {
-    local base="$HOME/.local/share/colab-setup" bin="$HOME/.local/bin"
+    local prefix="${COLAB_SETUP_PREFIX:-}"
+    if [[ -z "$prefix" ]]; then
+        prefix="$HOME/.local"
+        if [[ "$EUID" == 0 && "$(uname -s)" == Linux ]]; then prefix=/usr/local; fi
+    fi
+    [[ "$prefix" == /* ]] || { echo 'COLAB_SETUP_PREFIX must be an absolute path.' >&2; return 1; }
+    local base="$prefix/share/colab-setup" bin="$prefix/bin"
     local url="https://codeload.github.com/doubleDimple/shell-tools/tar.gz/refs/heads/master"
     local marker="# Managed by shell-tools/google-colab/install.sh"
-    local cmd="$bin/colab-setup" tool
+    local cmd="$bin/colab-setup" old="$HOME/.local/bin/colab-setup" tool
     for tool in curl tar python3; do
         if ! command -v "$tool" >/dev/null; then
             echo "缺少依赖 / Missing command: $tool" >&2
             return 1
         fi
     done
-    if [[ -e "$cmd" || -L "$cmd" ]]; then
-        if [[ -L "$cmd" || ! -f "$cmd" ]] || ! grep -Fxq "$marker" "$cmd"; then
-            echo "保留已有命令，请先检查 / Existing command left untouched: $cmd" >&2
-            return 1
-        fi
+    if [[ -L "$cmd" && "$(readlink "$cmd")" == "$base/app/setup.sh" ]]; then
+        : # 本安装器创建的链接
+    elif [[ -e "$cmd" || -L "$cmd" ]] && { [[ -L "$cmd" || ! -f "$cmd" ]] || ! grep -Fxq "$marker" "$cmd"; }; then
+        echo "保留已有命令，请先检查 / Existing command left untouched: $cmd" >&2
+        return 1
     fi
     if [[ -L "$base/app" || ( -e "$base/app" && ! -f "$base/app/.managed" ) ]]; then
         echo "保留已有目录，请先检查 / Existing installation left untouched: $base/app" >&2
         return 1
     fi
 
-    mkdir -p "$base" "$bin"
+    (umask 022; mkdir -p "$base" "$bin")
     stage=$(mktemp -d "$base/.install.XXXXXX")
     trap 'rm -rf "$stage"' EXIT
     # 整个版本一次下载。缺件或下载失败时，已经安装的版本仍可使用。
@@ -36,26 +42,31 @@ install_colab_setup() {
     source "$stage/src/lib.sh"
     copy_colab_files "$stage/src" "$stage/app" required
     bash "$stage/app/setup.sh" --help >"$stage/help"
-    grep -q -- '--manager-setup' "$stage/help" || {
-        echo '下载的版本缺少管理菜单，请稍后重试 / No management menu in this version. Retry later.' >&2
+    grep -q -- '--manager-status' "$stage/help" || {
+        echo '下载的版本缺少后台管理功能，请稍后重试 / Missing background manager. Retry later.' >&2
         return 1
     }
     touch "$stage/app/.managed"
-    cat >"$stage/launcher" <<'EOF'
-#!/usr/bin/env bash
-# Managed by shell-tools/google-colab/install.sh
-export PATH="$HOME/.local/bin:$PATH"
-exec bash "$HOME/.local/share/colab-setup/app/setup.sh" "$@"
-EOF
-    chmod 700 "$stage/launcher"
+    chmod 755 "$stage/app" "$stage/app"/*.sh
+    chmod 644 "$stage/app"/*.py "$stage/app/README.md"
+    ln -s "$base/app/setup.sh" "$stage/launcher"
     if [[ -d "$base/app" ]]; then mv "$base/app" "$stage/previous"; fi
     if ! mv "$stage/app" "$base/app"; then
         if [[ -d "$stage/previous" ]]; then mv "$stage/previous" "$base/app"; fi
         return 1
     fi
     mv -f "$stage/launcher" "$cmd"
+    # 老版本的私有启动器可能排在 /usr/local/bin 前。只迁移本安装器创建的文件。
+    if [[ "$old" != "$cmd" && -f "$old" && ! -L "$old" ]] && grep -Fxq "$marker" "$old"; then
+        ln -s "$base/app/setup.sh" "$stage/old-launcher"
+        mv -f "$stage/old-launcher" "$old"
+    fi
     printf '安装完成 / Installed  %s\n' "$cmd"
-    printf '%s\n' 'export PATH="$HOME/.local/bin:$PATH"' 'colab-setup --help'
+    case ":${PATH}:" in
+        *":$bin:"*) ;;
+        *) printf 'export PATH=%q:"$PATH"\n' "$bin" ;;
+    esac
+    printf '%s\n' 'colab-setup --manager-setup --background' 'colab-setup --help'
 }
 
 install_colab_setup

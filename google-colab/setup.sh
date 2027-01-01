@@ -26,6 +26,11 @@ ensure_proxy() {
 }
 
 SRC=${BASH_SOURCE[0]}
+# install.sh 的命令是软链接，配套文件在脚本实际所在的目录。
+if [[ -L "$SRC" && "$SRC" != /dev/fd/* ]]; then
+    target=$(readlink "$SRC")
+    if [[ "$target" == /* ]]; then SRC="$target"; else SRC="$(dirname "$SRC")/$target"; fi
+fi
 DIR=$(cd "$(dirname "$SRC")" 2>/dev/null && pwd || true)
 if [[ -z "$DIR" || ! -f "$DIR/lib.sh" ]]; then
     ensure_proxy
@@ -64,6 +69,7 @@ TELEGRAM=0
 TELEGRAM_SETUP=0
 TELEGRAM_LANG=""
 MANAGER=""
+MANAGER_BACKGROUND=0
 FOREGROUND=0
 BACKGROUND_EXECUTION=0
 SESSION_ARG=""
@@ -87,22 +93,14 @@ colab-setup  ·  Google Colab / Hermes / Telegram
   colab usage             $(localize '查看余额和用量' 'Check usage')
 
 VPS  ·  $(localize 'Telegram 管理菜单（独立机器人，只接受管理员私聊）' 'Telegram management menu (dedicated bot, admin DM only)')
-  $(localize '先进入 tmux，再绑定管理机器人。绑定时不开 GPU。' 'Enter tmux first, then bind a manager bot. Binding does not start a GPU.')
-  tmux new -s colab-manager
-  colab-setup --manager-setup
-  $(localize '私聊 /start 或 /menu 选 GPU、开机、查会话和余额、关机。确认后按 Ctrl+B，松开按 D。' 'DM /start or /menu to select a GPU, start, list, check usage or stop. Detach with Ctrl+B then D.')
-  $(localize '返回已有管理终端' 'Return to the running manager')
-  tmux attach -t colab-manager
-  $(localize '管理进程已退出时，使用保存的配置重新启动' 'If the manager exited, restart with saved settings')
-  colab-setup --manager
-
-VPS  ·  $(localize '在 VPS 上保持前台连接，Mac 可关机' 'Keep the client on a VPS while your Mac is off')
-  $(localize '先在 VPS 上进入 tmux，再运行下一条命令。只查看已有任务时用下方的 attach。' 'Enter tmux on the VPS first, then run the next command. Use attach below to check an existing job.')
-  tmux new -s colab
-  colab-setup --gpu A100 --telegram-setup --foreground --drive --telegram-lang both
-  $(localize '确认机器人已连接后按 Ctrl+B，松开后按 D。重新登录 VPS 后执行' 'Once Telegram connects, press Ctrl+B, release, then press D. To return after signing in again, run')
-  tmux attach -t colab
-  $(localize 'tmux 可在 SSH 断开后继续运行。VPS 重启或 Colab 回收仍会中断连接。' 'tmux survives SSH disconnection. A VPS reboot or Colab reclamation can still end the connection.')
+  $(localize '首次绑定，按提示授权后自动转到后台。绑定时不开 GPU。' 'Bind once and continue in the background after sign-in. Binding does not start a GPU.')
+  colab-setup --manager-setup --background
+  $(localize '私聊 /start 或 /menu 选 GPU、开机、查会话和余额、关机。' 'DM /start or /menu to select a GPU, start, list, check usage or stop.')
+  $(localize '查看管理进程、停止管理进程、使用已保存的配置启动（按需执行一条）' 'Check, stop, or start the manager with saved settings. Run one as needed.')
+  colab-setup --manager-status
+  colab-setup --manager-stop
+  colab-setup --manager --background
+  $(localize '省略 --background 在当前终端运行。停止管理进程不会释放 GPU。' 'Omit --background to run in the terminal. Stopping the manager does not release a GPU.')
 
 Telegram  ·  $(localize 'Colab 内核后台执行（Ultra / Pro+，按需选一条）' 'Background execution in the Colab kernel (Ultra / Pro+, choose one)')
   $(localize '开机并配置机器人' 'Start a VM and set up Telegram')
@@ -195,6 +193,9 @@ $(localize '参数（未配置快捷命令时，在脚本目录用 bash setup.sh
   --connect         $(localize '只登录已有机器，可加 --session NAME' 'SSH only, optionally specify --session NAME')
   --manager-setup   $(localize '在 VPS 绑定并启动管理机器人，可加 --telegram-lang both' 'Bind and run a management bot on a VPS. Optionally add --telegram-lang both')
   --manager         $(localize '在 VPS 启动已绑定的管理机器人' 'Run the saved management bot on the VPS')
+  --background      $(localize '搭配 --manager-setup 或 --manager，授权后在 VPS 后台运行管理菜单' 'Detach the VPS manager after sign-in. Use with --manager-setup or --manager')
+  --manager-status  $(localize '查看管理进程状态' 'Check the manager process')
+  --manager-stop    $(localize '停止管理进程，保留 GPU' 'Stop only the manager, keeping the GPU')
   --telegram-setup  $(localize '设置管理员、用户和群并启动' 'Edit access and start Telegram')
   --telegram        $(localize '按已有权限启动机器人' 'Start Telegram with saved access')
   --telegram-lang zh|en|both
@@ -242,7 +243,8 @@ while [[ $# -gt 0 ]]; do
         --profile) PROFILE="$2"; HERMES=1; shift 2 ;;
         --telegram) TELEGRAM=1; HERMES=1; shift ;;
         --telegram-setup) TELEGRAM_SETUP=1; TELEGRAM=1; HERMES=1; shift ;;
-        --manager-setup|--manager)
+        --background) MANAGER_BACKGROUND=1; shift ;;
+        --manager-setup|--manager|--manager-status|--manager-stop)
             if [[ -n "$MANAGER" ]]; then err "$(localize '只选一个管理模式' 'Choose one manager mode')"; exit 2; fi
             MANAGER="$1"; shift ;;
         --telegram-lang)
@@ -270,10 +272,14 @@ done
 
 if [[ -n "$MANAGER" ]]; then
     if (( GPU_SET || HIGH_MEM || INSTALL_ALL || HERMES || CONNECT || FOREGROUND || BACKGROUND_EXECUTION )) ||
-       [[ -n "$MODEL_ARG$SESSION_ARG$PROFILE" ]]; then
-        err "$(localize '管理机器人只能搭配 --lang 和 --telegram-lang。' 'Only --lang and --telegram-lang may accompany manager mode.')"
+       [[ -n "$MODEL_ARG$SESSION_ARG$PROFILE" ]] ||
+       { [[ "$MANAGER" == --manager-status || "$MANAGER" == --manager-stop ]] && [[ "$MANAGER_BACKGROUND" == 1 || -n "$TELEGRAM_LANG" ]]; }; then
+        err "$(localize '管理机器人参数不兼容，请查看 colab-setup --help。' 'Incompatible manager options. See colab-setup --help.')"
         exit 2
     fi
+elif [[ "$MANAGER_BACKGROUND" == 1 ]]; then
+    err "$(localize '--background 只能搭配 --manager-setup 或 --manager。' 'Use --background with --manager-setup or --manager.')"
+    exit 2
 elif [[ -n "$TELEGRAM_LANG" && "$TELEGRAM" == 0 ]]; then
     err "$(localize '--telegram-lang 需搭配 --telegram 或 --telegram-setup' \
                     'Use --telegram-lang with --telegram or --telegram-setup')"
@@ -1010,6 +1016,9 @@ setup_menu() {
 }
 
 if [[ -n "$MANAGER" ]]; then
+    if [[ "$MANAGER" == --manager-status || "$MANAGER" == --manager-stop ]]; then
+        exec python3 "$DIR/telegram_manager.py" "--${MANAGER#--manager-}" --lang "$UI_LANG"
+    fi
     if on_gpu_vm; then
         err "$(localize '请在 VPS 上启动管理机器人。' 'Run the manager on your VPS.')"
         exit 2
@@ -1022,6 +1031,7 @@ if [[ -n "$MANAGER" ]]; then
     ensure_colab_cli
     manager_args=(--lang "$UI_LANG")
     if [[ "$MANAGER" == --manager-setup ]]; then manager_args+=(--setup); fi
+    if [[ "$MANAGER_BACKGROUND" == 1 ]]; then manager_args+=(--background); fi
     if [[ -n "$TELEGRAM_LANG" || "$LANG_SET" == 1 ]]; then
         manager_args+=(--telegram-lang "${TELEGRAM_LANG:-$UI_LANG}")
     fi

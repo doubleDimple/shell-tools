@@ -20,26 +20,25 @@ colab-setup --gpu A100 --drive
 
 **管理机器人常驻 VPS**，只接受你本人在 Telegram 私聊中的操作。即使 Colab 回收了 GPU，你也能用手机查看余额、重新选卡开机。**聊天机器人和模型运行在 Colab GPU 上**，需要聊天时再单独配置。两个机器人各用一枚令牌。
 
-#### 第 1 步　在 VPS 安装依赖
+#### 第 1 步　在 VPS 下载并安装
 
-以下以 Ubuntu / Debian 为例。已用 root 登录时省略 `sudo`。后续请一直使用同一个 VPS 用户。
-
-```bash
-sudo apt-get update
-sudo apt-get install -y ca-certificates curl tar python3 python3-venv openssh-client tmux
-```
-
-#### 第 2 步　下载并检查 colab-setup
-
-直接在 VPS 执行，无需从 Mac 传文件。安装程序只在当前用户目录安装或更新脚本，不登录 Google，也不会申请 GPU。
+在普通 SSH 终端执行。安装器自动创建 `colab-setup` 软链接。更新时也用这条命令。
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/doubleDimple/shell-tools/master/google-colab/install.sh | bash
-export PATH="$HOME/.local/bin:$PATH"
+```
+
+- Linux 的 root 用户会安装到 `/usr/local/share/colab-setup`，命令在 `/usr/local/bin/colab-setup`。普通用户的命令在 `~/.local/bin/colab-setup`。如果安装器提示 `export PATH=...`，在当前终端执行它给出的那一行。
+- 首次使用的 Ubuntu / Debian 如果缺少依赖，运行 `sudo apt-get update && sudo apt-get install -y ca-certificates curl tar python3 python3-venv openssh-client` 再安装。已用 root 登录时省略两处 `sudo`。
+- 安装不会登录 Google 或申请 GPU。后续绑定、启动和查看状态请使用同一个 VPS 用户。
+
+#### 第 2 步　检查命令（可选）
+
+```bash
 colab-setup --help
 ```
 
-在帮助里看到 `--manager-setup` 就说明已安装支持管理菜单的版本。如果新登录时找不到命令，可将上面的 `export` 加到 `~/.bashrc` 或 `~/.zshrc`，也可以直接使用 `~/.local/bin/colab-setup`。
+在帮助里看到 `--manager-status` 就说明已安装支持后台管理的版本。
 
 #### 第 3 步　创建专用的 Telegram 管理机器人
 
@@ -53,23 +52,15 @@ cat ~/.config/google-colab/cloud-project
 
 #### 第 4 步　在 VPS 绑定并启动管理机器人
 
-在 VPS 的普通 SSH 终端执行以下命令。它会创建 `colab-manager` 会话，已有同名会话时会[直接进入原会话](https://man.openbsd.org/tmux#new-session)。
+在普通 SSH 终端直接执行。默认中文，需要中英双语菜单时加 `--telegram-lang both`，仅需英文时加 `--lang en`。
 
 ```bash
-tmux new-session -A -s colab-manager
-```
-
-> **看到 `duplicate session: colab-manager`** 表示该终端会话已经存在。若底部已有 tmux 状态栏，运行 `tmux display-message -p '#S'` 查看当前会话名。显示 `colab-manager` 就直接继续。如果在其他会话，运行 `tmux switch-client -t colab-manager`。无需删除重建。
-
-进入后，若已显示「管理菜单已启动」，直接到第 5 步。若看到命令提示符，首次绑定运行下面这条命令。默认中文，需要中英双语菜单时加 `--telegram-lang both`，仅需英文时加 `--lang en`。
-
-```bash
-~/.local/bin/colab-setup --manager-setup
+colab-setup --manager-setup --background
 ```
 
 首次启动会安装官方 Colab CLI。按顺序输入管理机器人 Token（输入时不回显）、个人数字 ID 和 Google Cloud 项目 ID。项目留空且没有默认值时，仍能查会话、余额和关机，开机前需重新绑定并填入项目。
 
-按提示用手机或电脑浏览器打开 Google 授权链接，授权码只粘贴回 VPS 终端。看到「管理菜单已启动」后继续下一步。**绑定本身不会开机。**
+按提示用手机或电脑浏览器打开 Google 授权链接，授权码只粘贴回 VPS 终端。看到「管理机器人已转入后台」并回到命令提示符后即可断开 SSH、关闭 Mac。**绑定本身不会开机。** 若已绑定，直接用第 6 步的启动命令。
 
 #### 第 5 步　在手机上使用管理菜单
 
@@ -84,46 +75,39 @@ tmux new-session -A -s colab-manager
 
 开机和关机确认按钮仅一次有效，90 秒后失效。只用最新一条菜单，过期后发送 `/menu`。管理机器人不会执行聊天中的命令，也不会自动重开已被回收的机器。
 
-#### 第 6 步　断开 SSH 后继续管理
+#### 第 6 步　查看状态、停止或重启
 
-确认手机菜单有响应后，在 VPS 终端先按 `Ctrl+B`，松开再按 `D`。看到 `detached` 后即可断开 SSH、关闭 Mac。管理进程留在 VPS 上。下次登录 VPS 时用下面的命令返回原终端。
-
-```bash
-tmux attach -t colab-manager
-```
-
-**更新或重启**　更新脚本时重新执行第 2 步。回到管理终端按 `Ctrl+C` 停止旧进程，然后运行下方命令沿用保存的配置。若 VPS 已重启，先重新运行 `tmux new-session -A -s colab-manager`。没有可用系统钥匙串时可能需要再次授权 Google。
+按需执行其中一条。**停止管理进程不会关闭 GPU**，需要释放算力时先用手机菜单关机。
 
 ```bash
-~/.local/bin/colab-setup --manager
+# 查看管理进程是否在运行
+colab-setup --manager-status
+
+# 停止管理进程，保留绑定和 GPU
+colab-setup --manager-stop
+
+# 沿用保存的配置在后台启动
+colab-setup --manager --background
+
+# 查看最近的后台日志
+tail -n 50 ~/.config/google-colab/manager.log
 ```
 
-要更改绑定，先停止旧管理进程，再按第 4 步运行 `~/.local/bin/colab-setup --manager-setup`。管理机器人令牌和管理员 ID 保存在 VPS 当前用户的 `~/.config/google-colab/manager.json`（权限 `600`），不会同步到 Colab 或 Drive。
+- **更新**　重新执行第 1 步，然后先停止管理进程，再用 `colab-setup --manager --background` 启动新版。旧版如果仍在前台运行，可在原终端按 `Ctrl+C` 停止。
+- **改绑定**　先停止管理进程，再执行 `colab-setup --manager-setup --background`。令牌和管理员 ID 保存在 `~/.config/google-colab/manager.json`（权限 `600`），不会同步到 Colab 或 Drive。
+- **VPS 重启后**　用 `colab-setup --manager --background` 重新启动。没有可用系统钥匙串时可能需要再次授权 Google。省略 `--background` 可在前台观察输出。
 
-#### 在独立终端运行 Hermes 聊天机器人
+#### 在 VPS 上配置 Hermes 聊天机器人（可选）
 
-**管理菜单开机仅分配 GPU。** 如果还要运行 Hermes 聊天机器人，在 VPS 上另开一个 tmux 会话，保留管理进程。
+**管理菜单开机仅分配 GPU。** 还需要 AI 聊天时，在 VPS 上使用管理机器人返回的会话名，选择模型并输入另一枚聊天机器人 Token。下面以已开机的 `a100` 为例。有 Colab 后台执行权益时，可用以下命令让 Colab 内核运行聊天网关。
 
 ```bash
-tmux new -s colab
+colab-setup --session a100 --telegram-setup --drive --background-execution --telegram-lang both
 ```
 
-进入新终端后，按需执行下面**一条**命令。已从手机开机时直接使用管理机器人返回的 `--session` 命令，选择模型并输入独立的聊天机器人 Token。
+按提示另行授权 Drive，等脚本确认 Telegram 已连接、断开后内核仍在执行，再关闭 SSH。要让 VPS 客户端保持连接，可把 `--background-execution` 换成 `--foreground` 并保留该终端。详见[聊天网关的几种运行方式](#关掉-mac-后继续用-telegram)。
 
-```bash
-# 已从管理菜单开机，在该会话上安装。将 a100 换成实际会话名
-colab-setup --session a100 --telegram-setup --foreground --drive --telegram-lang both
-
-# 原网关已停止，在同一台机器上复用已保存的权限
-colab-setup --session a100 --telegram --foreground --drive
-
-# 还未开机时，直接在终端申请或复用 A100，并配置聊天机器人
-colab-setup --gpu A100 --telegram-setup --foreground --drive --telegram-lang both
-```
-
-首次运行会安装官方 CLI。用手机或电脑浏览器打开终端给出的 Google 链接，授权码只粘贴回自己的 VPS 终端。按提示另行授权 Drive。确认机器人能回复后，先按 `Ctrl+B`，松开再按 `D`，即可断开 SSH 或关闭 Mac。
-
-重新登录 VPS 后用 `tmux attach -t colab` 查看原任务。若找不到该终端，先用 `~/.local/bin/colab sessions` 核实 GPU 状态。退出 tmux 不会自动释放 GPU。VPS 重启或网络中断可能导致客户端掉线，Colab 也可能提前回收，无法保证运行满 24 小时。
+`--background` 只管理 VPS 上的菜单进程。Colab 仍可能提前回收 GPU，管理机器人不会自动续开机器。
 
 ### 在网页开好机器后从 Mac 连接
 
@@ -636,8 +620,9 @@ colab-code --tunnel
 在项目的 `google-colab` 目录运行。Python 测试需要 Python 3.10+ 和 PyYAML。完整的 Telegram 消息分发测试还需要 `python-telegram-bot==22.8`，缺少时会跳过这些用例。测试只用临时目录和模拟接口。
 
 ```bash
+bash test_install.sh
 bash test_setup.sh
-python3 -m unittest -v test_alloc test_hermes test_drive test_telegram test_kernel_gateway
+python3 -m unittest -v test_alloc test_hermes test_drive test_telegram test_kernel_gateway test_telegram_manager test_manager_background
 ```
 
 ## 常用命令

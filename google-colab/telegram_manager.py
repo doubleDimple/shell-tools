@@ -8,8 +8,12 @@ import json
 import os
 import re
 import secrets
+import signal
+import stat
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -340,15 +344,106 @@ def poll(manager):
                 time.sleep(5)
 
 
+def launch_background():
+    """子进程先使用原终端完成授权，成功脱离终端后才通知调用者。"""
+    reader, writer = os.pipe()
+    with os.fdopen(reader, "rb") as ready:
+        try:
+            command = [sys.executable, "-u", __file__, *sys.argv[1:], "--ready-fd", str(writer)]
+            worker = subprocess.Popen(command, pass_fds=(writer,))
+        finally:
+            os.close(writer)
+        if ready.read(1) != b"1":
+            raise SystemExit(worker.wait() or 1)
+    print(f"管理机器人已转入后台 / Manager running in background (PID {worker.pid})", flush=True)
+
+
+def detach():
+    # 在登录后再 setsid，输入 Token 和授权码时仍有可用的控制终端。
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os.setsid()
+    os.chdir(CONFIG.parent)
+    log = os.open(CONFIG.with_suffix(".log"), os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        os.fchmod(log, 0o600)
+        with open(os.devnull, "rb") as null:
+            os.dup2(null.fileno(), 0)
+        os.dup2(log, 1)
+        os.dup2(log, 2)
+    finally:
+        os.close(log)
+
+
+def listen_for_stop():
+    # 令当前进程自己退出，避免给 PID 已被复用的其他程序发信号。
+    fifo = CONFIG.with_suffix(".fifo")
+    if fifo.exists() and stat.S_ISFIFO(fifo.lstat().st_mode):
+        fifo.unlink()
+    os.mkfifo(fifo, 0o600)
+    fd = os.open(fifo, os.O_RDWR | os.O_NOFOLLOW)
+
+    def wait_for_stop():
+        while os.read(fd, 1) != b"q":
+            pass
+        os.kill(os.getpid(), signal.SIGINT)
+
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    threading.Thread(target=wait_for_stop, daemon=True).start()
+    return fd
+
+
+def control_manager(lock, stop):
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        pass
+    else:
+        print("管理机器人未运行 / Manager is not running.")
+        return
+    try:
+        fd = os.open(CONFIG.with_suffix(".fifo"), os.O_WRONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    except OSError:
+        print("管理进程正在启动或为旧版，请查看原终端 / Manager starting or running an older version.")
+        return
+    try:
+        if not stat.S_ISFIFO(os.fstat(fd).st_mode):
+            raise SystemExit("管理通道异常 / Invalid manager control pipe.")
+        if not stop:
+            print("管理机器人正在运行 / Manager is running.")
+            return
+        os.write(fd, b"q")
+    finally:
+        os.close(fd)
+    for _ in range(50):
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            time.sleep(0.1)
+        else:
+            print("管理机器人已停止，未关闭 GPU / Manager stopped. GPU unchanged.")
+            return
+    print("正在等待当前操作结束，请稍后查看状态 / Stopping after the current operation. Check status later.")
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--setup", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--setup", action="store_true")
+    mode.add_argument("--status", action="store_true")
+    mode.add_argument("--stop", action="store_true")
+    parser.add_argument("--background", action="store_true")
+    parser.add_argument("--ready-fd", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--lang", choices=("zh", "en"), default="zh")
     parser.add_argument("--telegram-lang", choices=LANGUAGES)
     args = parser.parse_args()
     os.umask(0o077)
     CONFIG.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if args.background and args.ready_fd is None:
+        return launch_background()
     with CONFIG.with_suffix(".lock").open("a") as lock:
+        if args.status or args.stop:
+            return control_manager(lock, args.stop)
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -367,8 +462,22 @@ def main():
             if project:
                 alloc.save_project(project)
             save_config(config)
-        print(f"@{me['username']} · 管理菜单已启动，私聊发送 /start / Manager ready. Send /start in DM.", flush=True)
-        poll(Manager(api, me["id"], config, backend))
+        manager = Manager(api, me["id"], config, backend)
+        if args.background:
+            # 先检查轮询冲突，已有 Webhook 或其他客户端时不返回成功。
+            api("getUpdates", timeout=0, limit=1, allowed_updates=["message", "callback_query"])
+            print(f"@{me['username']} · 私聊发送 /start / Send /start in DM.", flush=True)
+            detach()
+        fd = listen_for_stop()
+        try:
+            print(f"@{me['username']} · 管理菜单已启动，私聊发送 /start / Manager ready. Send /start in DM.", flush=True)
+            if args.background:
+                os.write(args.ready_fd, b"1")
+                os.close(args.ready_fd)
+            poll(manager)
+        finally:
+            os.close(fd)
+            CONFIG.with_suffix(".fifo").unlink(missing_ok=True)
 
 
 if __name__ == "__main__":
