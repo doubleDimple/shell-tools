@@ -87,6 +87,17 @@ class MenuTests(unittest.TestCase):
         self.backend.start.assert_called_once_with(("A100", True))
         self.assertIn("/menu", self.api.call_args.kwargs["text"])
 
+    def test_timeout_returns_to_menu_without_another_submission(self):
+        self.dispatch(message())
+        self.click("选 GPU")
+        self.click("A100 High-RAM")
+        self.backend.start.return_value = "timeout"
+        self.click("确认开机")
+        self.assertIn("申请超时，未重试", self.api.call_args.kwargs["text"])
+        self.click("运行中")
+        self.backend.start.assert_called_once_with(("A100", True))
+        self.backend.stop.assert_not_called()
+
     def test_stop_requires_selection_and_unique_fresh_button(self):
         self.dispatch(message("/menu"))
         self.click("Stop VM")
@@ -170,14 +181,25 @@ class ColabTests(unittest.TestCase):
             create.assert_not_called()
             self.state.client.list_assignments.side_effect = [[], [self.server]]
             self.assertEqual(self.backend.start(("A100", True)), "started")
-            create.assert_called_once_with("A100", "a100", True, "en")
+            create.assert_called_once()
+            self.assertEqual(create.call_args.args, ("A100", "a100", True, "en"))
+            self.assertIsInstance(create.call_args.kwargs["client"].session, tm.alloc.AllocationSession)
 
     def test_no_automatic_retry_or_stop_on_error(self):
         self.state.client.list_assignments.return_value = []
         with patch("telegram_manager.alloc.create_personal", return_value=3) as create:
             self.assertEqual(self.backend.start(("T4", False)), "capacity")
             self.assertEqual(create.call_count, 1)
+        with patch("telegram_manager.alloc.create_personal", return_value=124) as create:
+            self.assertEqual(self.backend.start(("T4", False)), "timeout")
+            self.assertEqual(create.call_count, 1)
         self.state.client.unassign.assert_not_called()
+
+    def test_session_lookup_timeout_stops_before_allocation(self):
+        self.state.client.list_assignments.side_effect = TimeoutError
+        with patch("telegram_manager.alloc.create_personal") as create:
+            self.assertEqual(self.backend.start(("T4", False)), "timeout")
+            create.assert_not_called()
 
     def test_same_name_different_machine_cannot_be_stopped(self):
         self.server.endpoint = "replacement"

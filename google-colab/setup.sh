@@ -14,6 +14,7 @@ set -euo pipefail
 
 # 统一通过官方 CLI 的个人 Colab 会话接口操作。重试由下方菜单控制。
 export COLAB_CLI_PUBLIC_API=0 COLAB_CLI_ASSIGN_RETRIES=0
+export COLAB_CLI_REQUEST_TIMEOUT="${COLAB_CLI_REQUEST_TIMEOUT:-60}"
 
 ensure_proxy() {
     if nc -z -G 1 127.0.0.1 7897 >/dev/null 2>&1; then
@@ -40,7 +41,7 @@ if [[ -z "$DIR" || ! -f "$DIR/lib.sh" ]]; then
     DIR="${HOME}/.config/google-colab/src"
     mkdir -p "$DIR"
     BASE="https://raw.githubusercontent.com/doubleDimple/shell-tools/master/google-colab"
-    for f in lib.sh setup.sh init.sh remote-init.sh code.sh alloc.py kernel_gateway.py telegram_manager.py bot.sh hermes.sh hermes_colab.py hermes_drive.py telegram_roles.py menu.py bot.py README.md; do
+    for f in lib.sh setup.sh init.sh remote-init.sh code.sh alloc.py colab_keyring.py kernel_gateway.py telegram_manager.py bot.sh hermes.sh hermes_colab.py hermes_drive.py telegram_roles.py menu.py bot.py README.md; do
         curl -fsSL --retry 3 -o "$DIR/$f" "$BASE/$f"
     done
     chmod 755 "$DIR/setup.sh" "$DIR/init.sh" "$DIR/code.sh" "$DIR/remote-init.sh" "$DIR/alloc.py" "$DIR/bot.sh" "$DIR/hermes.sh"
@@ -94,10 +95,13 @@ colab-setup  ·  Google Colab / Hermes / Telegram
   colab-setup --help      $(localize '查看命令速查表' 'Show this guide')
   colab sessions          $(localize '查看运行中的会话' 'List running VMs')
   colab usage             $(localize '查看余额和用量' 'Check usage')
+  $(localize '开机默认只申请一次。单次最多等 90 秒，超时先核对会话。手动选择自动重试后，间隔 30 秒，含首次最多 3 次，5 分钟后不再提交。' 'One GPU request by default. Wait up to 90s per attempt. Check sessions after a timeout. Optional retries run 30s apart, at most 3 attempts total and no new requests after 5 minutes.')
 
 VPS  ·  $(localize 'Telegram 管理菜单（独立机器人，只接受管理员私聊）' 'Telegram management menu (dedicated bot, admin DM only)')
   $(localize '使用个人 Colab 额度，无需 Cloud 项目。绑定时不开 GPU，授权后自动转到后台。' 'Uses personal Colab allowance. No Cloud project required. Binding starts the manager in the background without starting a GPU.')
   colab-setup --manager-setup --background
+  $(localize 'VPS 无系统钥匙串时，脚本为当前用户加密保存 Colab 登录。Drive 挂载单独授权。' 'On a VPS without a system keyring, the script stores encrypted credentials for this user. Drive access is separate.')
+  colab-setup --logout    $(localize '清除本地 Colab 登录，先停止管理机器人。不会关闭 GPU。' 'Clear local Colab credentials after stopping the manager. GPUs stay running.')
   $(localize '私聊 /start 或 /menu 选 GPU、开机、查会话和余额、关机。' 'DM /start or /menu to select a GPU, start, list, check usage or stop.')
   $(localize '查看管理进程、停止管理进程、使用已保存的配置启动（按需执行一条）' 'Check, stop, or start the manager with saved settings. Run one as needed.')
   colab-setup --manager-status
@@ -219,6 +223,12 @@ $(localize '参数（未配置快捷命令时，在脚本目录用 bash setup.sh
   -h, --help        $(localize '显示帮助' 'Show help')
 EOF
 }
+
+if [[ $# == 1 && "$1" == --logout ]]; then
+    resolve_colab_bin || { err "$(t colab_missing "$COLAB_BIN")"; exit 1; }
+    configure_colab_keyring
+    exec "$COLAB_BIN" logout
+fi
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -1233,14 +1243,22 @@ colab_allocate() {
         if [[ "$HIGH_MEM" == 1 ]]; then
             alloc_args+=(--high-mem)
         fi
-        "$py" "$DIR/alloc.py" "${alloc_args[@]}"
-        return
+        exec "$py" "$DIR/alloc.py" "${alloc_args[@]}"
     fi
     cli=(new -s "$SESSION" --gpu "$GPU")
     if [[ "$HIGH_MEM" == 1 ]]; then
         cli+=(--high-mem)
     fi
-    "$COLAB_BIN" "${cli[@]}"
+    exec "$COLAB_BIN" "${cli[@]}"
+}
+
+stop_allocation_client() {
+    # 只停止本地申请进程。已送达服务端的请求可能成功，绝不能自动释放或重发。
+    if kill -TERM "$1" 2>/dev/null; then
+        sleep 1
+        kill -KILL "$1" 2>/dev/null || true
+    fi
+    wait "$1" 2>/dev/null || true
 }
 
 # 申请一次。成功返回 0。失败返回 1，日志在 ALLOCATE_LOG，退出码在 ALLOCATE_STATUS。
@@ -1249,10 +1267,17 @@ try_allocate_once() {
     ALLOCATE_LOG=$(mktemp)
     colab_allocate >"$ALLOCATE_LOG" 2>&1 &
     pid=$!
+    trap 'stop_allocation_client "$pid"; rm -f "$ALLOCATE_LOG"; exit 130' INT TERM HUP
     start=$SECONDS
     label=$(localize "向个人 Colab 账号申请 ${GPU_LABEL}" "Requesting ${GPU_LABEL} from personal Colab")
     while kill -0 "$pid" 2>/dev/null; do
         elapsed=$((SECONDS - start))
+        if (( elapsed >= ALLOCATE_TIMEOUT || SECONDS >= ALLOCATE_END )); then
+            stop_allocation_client "$pid"
+            trap - INT TERM HUP
+            ALLOCATE_STATUS=124
+            return 1
+        fi
         if [[ -t 1 ]]; then
             printf '\r  %b→ %s · %ds%b' "$BRIGHT_CYAN" "$label" "$elapsed" "$NC"
         elif (( elapsed % 30 == 0 )); then
@@ -1260,6 +1285,7 @@ try_allocate_once() {
         fi
         sleep 1
     done
+    trap - INT TERM HUP
     if [[ -t 1 ]]; then printf '\n'; fi
     if wait "$pid"; then
         ALLOCATE_STATUS=0
@@ -1361,7 +1387,7 @@ wait_before_retry() {
     else
         label="循环开机，下次申请 ${GPU_LABEL} 还要"
     fi
-    while (( left > 0 )); do
+    while (( left > 0 && SECONDS < ALLOCATE_END )); do
         if [[ "$UI_LANG" == "en" ]]; then
             printf '\r  %b%s %ds. Ctrl+C to stop.%b\033[K' \
                 "${BRIGHT_CYAN}" "$label" "$left" "${NC}"
@@ -1377,7 +1403,7 @@ wait_before_retry() {
 
 # 只有用户主动选择换卡时才改变 GPU 或内存规格。
 choose_allocate_retry() {
-    local choice log="$1"
+    local choice log="$1" remaining
     while true; do
         echo
         if [[ "$UI_LANG" == "en" ]]; then
@@ -1386,21 +1412,25 @@ choose_allocate_retry() {
                 warn "If this account is new, open https://colab.research.google.com/ and accept the Terms of Service, then continue."
             fi
             echo "  1) Start again now"
-            echo "  2) Keep starting until one is free (every ${ALLOCATE_RETRY_SECONDS}s, Ctrl+C to stop)"
+            echo "  2) Retry every ${ALLOCATE_RETRY_SECONDS}s (3 attempts total, 5 min limit, Ctrl+C to stop)"
             echo "  3) Choose a different GPU or RAM configuration"
             echo "  0) Quit"
-            choice=$(ask "Choose" "1")
         else
             warn "本次未能分配 ${GPU_LABEL}。"
             if grep -q 'Terms of Service' "$log"; then
                 warn "如果是第一次用这个账号，先用浏览器打开 https://colab.research.google.com/ 同意服务条款，然后再继续。"
             fi
             echo "  1) 继续开机（马上再试一次）"
-            echo "  2) 循环开机（每 ${ALLOCATE_RETRY_SECONDS} 秒自动再试，直到申请到，Ctrl+C 停止）"
+            echo "  2) 自动重试（每 ${ALLOCATE_RETRY_SECONDS} 秒，含首次最多 3 次，限 5 分钟，Ctrl+C 停止）"
             echo "  3) 重新选择 GPU 或内存规格"
             echo "  0) 退出"
-            choice=$(ask "选择" "1")
         fi
+        remaining=$((ALLOCATE_END - SECONDS))
+        if (( remaining <= 0 )) || ! read -r -t "$remaining" -p "$(localize '选择' 'Choose') [0] > " choice; then
+            ALLOCATE_CHOICE=quit
+            return 0
+        fi
+        choice=${choice:-0}
         case "$choice" in
             1|y|Y|yes|YES) ALLOCATE_CHOICE=once; return 0 ;;
             2|l|L|loop) ALLOCATE_CHOICE=loop; return 0 ;;
@@ -1417,10 +1447,15 @@ choose_allocate_retry() {
     done
 }
 
-# 申请不到机器时不退出。交互终端里可以再试一次，或循环重试直到成功。
+# 含人工重试和换卡在内，整个流程共用尝试次数和截止时间。
 allocate_new_session() {
     local attempt=1 loop=0 retryable status
-    ALLOCATE_RETRY_SECONDS=30
+    local ALLOCATE_RETRY_SECONDS=30 ALLOCATE_END=$((SECONDS + 300))
+    local ALLOCATE_TIMEOUT="${COLAB_SETUP_ALLOCATE_TIMEOUT:-90}"
+    if [[ ! "$ALLOCATE_TIMEOUT" =~ ^[1-9][0-9]?$ ]] || (( ALLOCATE_TIMEOUT > 90 )); then
+        err "$(localize 'COLAB_SETUP_ALLOCATE_TIMEOUT 只能设置为 1 到 90 秒。' 'COLAB_SETUP_ALLOCATE_TIMEOUT must be 1 to 90 seconds.')"
+        exit 2
+    fi
     while true; do
         if (( attempt > 1 )) && session_is_up; then
             if [[ "$UI_LANG" == "en" ]]; then
@@ -1430,11 +1465,15 @@ allocate_new_session() {
             fi
             return 0
         fi
+        if (( SECONDS >= ALLOCATE_END )); then
+            err "$(localize '已到 5 分钟申请上限，停止重试。' '5-minute allocation limit reached. No more retries.')"
+            exit 124
+        fi
         if (( attempt > 1 )); then
             if [[ "$UI_LANG" == "en" ]]; then
-                info "Attempt ${attempt}: asking Google for ${GPU_LABEL}"
+                info "Attempt ${attempt}/3 · ${GPU_LABEL}"
             else
-                info "第 ${attempt} 次申请 ${GPU_LABEL}"
+                info "第 ${attempt}/3 次申请 ${GPU_LABEL}"
             fi
         fi
         if try_allocate_once; then
@@ -1445,6 +1484,11 @@ allocate_new_session() {
                 exit 1
             fi
             return 0
+        fi
+        if [[ "$ALLOCATE_STATUS" == 124 ]]; then
+            rm -f "$ALLOCATE_LOG"
+            err "$(localize '申请超时，已停止重试。请先查看运行中的会话，Google 可能已收到申请。' 'Allocation timed out. No retry. Check sessions first as Google may have received the request.')"
+            exit 124
         fi
         if session_is_up; then
             rm -f "$ALLOCATE_LOG"
@@ -1457,6 +1501,12 @@ allocate_new_session() {
         fi
         printf '\n'
         status=$ALLOCATE_STATUS
+        if (( attempt >= 3 || SECONDS >= ALLOCATE_END )); then
+            cat "$ALLOCATE_LOG" >&2
+            rm -f "$ALLOCATE_LOG"
+            err "$(localize '已到申请上限（最多 3 次或 5 分钟），停止重试。' 'Allocation limit reached (3 attempts or 5 minutes). No more retries.')"
+            exit "$status"
+        fi
         if allocation_blocked "$ALLOCATE_LOG"; then
             cat "$ALLOCATE_LOG" >&2
             if [[ -t 0 ]] && offer_stop_then_retry; then

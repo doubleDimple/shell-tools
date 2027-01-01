@@ -23,6 +23,7 @@ set -eu
 echo "$1" >>"$TMPDIR/actions"
 case "$1" in
     version) echo mock ;;
+    logout) exit 0 ;;
     whoami) echo 'Email: test@example.org' ;;
     sessions)
         [[ "${FAIL_SESSIONS:-}" != 1 ]] || exit 39
@@ -136,6 +137,10 @@ if [[ "${1##*/}" == alloc.py ]]; then
     shape=Standard
     if [[ "${*:7}" == *--high-mem* ]]; then shape=High-RAM; fi
     echo "$shape" >>"$TMPDIR/attempts"
+    if [[ "${HANG_ALLOC:-}" == 1 ]]; then
+        echo "$$" >"$TMPDIR/allocate-pid"
+        exec /bin/sleep 50
+    fi
     if [[ "$shape" == High-RAM && ( "${FAIL_HIGH:-}" == 1 || -e "$TMPDIR/fail_once" ) ]]; then
         rm -f "$TMPDIR/fail_once"
         echo '[colab] A100 High-RAM (NO_RUNTIMES)'
@@ -211,6 +216,9 @@ for gpu in A100 T4; do
     grep -Fxq "  colab-setup --gpu $gpu --high-mem --telegram-setup --foreground --drive" "$tmp/help"
 done
 [[ ! -e "$tmp/actions" ]]
+check_status 0 --logout
+grep -Fxq logout "$tmp/actions"
+rm "$tmp/actions"
 
 check_status 2 --manager-setup
 check_status 2 --manager --manager-setup
@@ -583,6 +591,23 @@ for key in (b"1\n", b"2\n"):
     assert result.returncode == 0, (result.stdout, result.stderr)
     assert (root / "attempts").read_text().splitlines() == ["High-RAM", "High-RAM"]
     assert ("下次申请" in result.stdout) == (key == b"2\n")
+for key, expected in ((b"\n", 1), (b"2\n", 3), (b"1\n1\n1\n", 3)):
+    (root / "sessions").write_text("")
+    (root / "attempts").write_text("")
+    result = run(key, FAIL_HIGH="1")
+    assert result.returncode == 3, (result.stdout, result.stderr)
+    assert (root / "attempts").read_text().splitlines() == ["High-RAM"] * expected
+    assert ("已到申请上限" in result.stderr) == (expected == 3)
+(root / "attempts").write_text("")
+result = run(b"2\n", HANG_ALLOC="1", COLAB_SETUP_ALLOCATE_TIMEOUT="2")
+assert result.returncode == 124 and "申请超时" in result.stderr, (result.stdout, result.stderr)
+assert (root / "attempts").read_text().splitlines() == ["High-RAM"]
+try:
+    os.kill(int((root / "allocate-pid").read_text()), 0)
+except ProcessLookupError:
+    pass
+else:
+    raise AssertionError("Allocation client still running")
 (root / "sessions").write_text("[l4] local | Hardware: L4 | Shape: Standard | Variant: GPU\n")
 for reason in ("TOO_MANY_ACTIVE_RUNTIMES", "precondition failed"):
     result = run(b"\n", REFUSAL=reason)

@@ -3,12 +3,41 @@
 import io
 import os
 import sys
+import threading
+import time
 import unittest
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import alloc
+
+
+class DeadlineTests(unittest.TestCase):
+    def test_slow_request_and_late_post_are_bounded(self):
+        release = threading.Event()
+        session = Mock()
+        session.request.side_effect = lambda *a, **kw: release.wait(3)
+        limited = alloc.AllocationSession(session, time.monotonic() + 0.15)
+        try:
+            with self.assertRaises(TimeoutError):
+                limited.request("GET", "test", timeout=60)
+            with self.assertRaises(TimeoutError):
+                limited.request("POST", "test")
+        finally:
+            release.set()
+        self.assertEqual(session.request.call_count, 1)
+        self.assertLessEqual(session.request.call_args.kwargs["timeout"], 0.15)
+
+    def test_socket_timeout_does_not_retry(self):
+        from requests.exceptions import ReadTimeout
+
+        session = Mock()
+        session.request.side_effect = ReadTimeout()
+        limited = alloc.AllocationSession(session, time.monotonic() + 5)
+        with self.assertRaises(TimeoutError):
+            limited.request("POST", "test")
+        self.assertEqual(session.request.call_count, 1)
 
 
 class AttachTests(unittest.TestCase):
@@ -126,7 +155,7 @@ class AttachTests(unittest.TestCase):
             self.assertEqual(self.state.client.assign.call_args.kwargs,
                              {"variant": "GPU", "accelerator": "A100", "shape": "HIGH_RAM"})
             self.assertEqual(self.store._save_raw.call_args.args[1]["a100"].endpoint, self.vm.endpoint)
-            for failure, status in [(ValueError("sensitive-token"), 3), (RuntimeError(), 1), (TimeoutError(), 1)]:
+            for failure, status in [(ValueError("sensitive-token"), 3), (RuntimeError(), 1), (TimeoutError(), 124)]:
                 self.state.client.assign.side_effect = failure
                 self.assertEqual(alloc.main(), status)
         self.assertEqual(self.state.client.assign.call_count, 4)

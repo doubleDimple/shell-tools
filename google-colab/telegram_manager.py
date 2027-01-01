@@ -106,8 +106,8 @@ def check_google_login(backend, lang):
             return (original or input)(prompt)
         if not sys.stdin.isatty():
             raise SystemExit(tr("请在 VPS 交互终端完成 Google 授权。", "Sign in from an interactive terminal."))
-        print(tr("用浏览器打开上面的链接，授权后复制网页显示的授权码。",
-                 "Open the link in a browser, approve access and copy the code shown on the page."))
+        print(tr("在浏览器打开上面的链接，用有 Colab 权益的账号授权，复制网页显示的授权码。",
+                 "Open the link in a browser, sign in with the account that has your Colab benefits and copy the code."))
         while True:
             code = getpass.getpass(tr("粘贴 Google 授权码（输入隐藏，q 取消） > ",
                                       "Paste the Google authorization code (hidden, q to cancel) > ")).strip()
@@ -127,6 +127,14 @@ def check_google_login(backend, lang):
         while True:
             try:
                 backend.sessions()
+                if os.environ.get("PYTHON_KEYRING_BACKEND") == "colab_keyring.ColabKeyring":
+                    import keyring
+
+                    if not keyring.get_password("google-colab-cli", "oauth_token"):
+                        raise SystemExit(tr("无法保存 Colab 登录，请检查 VPS 用户目录权限。",
+                                            "Could not persist sign-in. Check home directory permissions."))
+                    print(tr("已登录 Colab · 当前 VPS 用户可复用加密凭据。",
+                             "Signed in to Colab · encrypted credentials available for this VPS user."))
                 return
             except InvalidGrantError:
                 if not sys.stdin.isatty():
@@ -162,9 +170,9 @@ class Colab:
         state.use_public_api = False
         self.state = state
 
-    def sessions(self):
+    def sessions(self, client=None):
         # CLI 的 sync_sessions 会缓存会话名。长期运行时每次都重新匹配服务器和本机记录。
-        active = self.state.client.list_assignments()
+        active = (client or self.state.client).list_assignments()
         names = {s.endpoint: s.name for s in self.state.store.list().values()}
         return [
             Machine(names.get(a.endpoint, "?"), a.endpoint,
@@ -180,16 +188,24 @@ class Colab:
     def start(self, option):
         if option not in GPU_OPTIONS:
             raise ValueError("Invalid GPU")
+        try:
+            return self._start(option, alloc.allocation_client(self.state.client))
+        except TimeoutError:
+            return "timeout"
+
+    def _start(self, option, client):
         gpu, high = option
         name = gpu.lower()
-        if any(m.name == name or m.gpu == gpu for m in self.sessions()):
+        if any(m.name == name or m.gpu == gpu for m in self.sessions(client)):
             return "existing"
         # 只复用开机逻辑。不开 SSH，不下载模型，不接收或执行用户输入的命令。
-        status = alloc.create_personal(gpu, name, high, "en")
+        status = alloc.create_personal(gpu, name, high, "en", client=client)
+        if status == 124:
+            return "timeout"
         if status:
             return "capacity" if status == 3 else "unknown"
         if not any(m.name == name and m.gpu == gpu and (gpu not in ("A100", "T4") or m.high == high)
-                   for m in self.sessions()):
+                   for m in self.sessions(client)):
             return "unknown"
         return "started"
 
@@ -346,7 +362,8 @@ class Manager:
                                                "Stopping erases the VM disk. Unsaved data will be lost. Confirm within 90 seconds."),
                       [[(self.label("确认关机", "Confirm stop"), "stop", value), cancel]], confirm=True)
         elif action == "start":
-            self.show(tr("正在申请机器，可能需要几分钟。", "Requesting a VM. This can take a few minutes."), [])
+            self.show(tr("正在申请 GPU，本次最多等待 90 秒，不自动重试。",
+                         "Requesting a GPU. Waiting up to 90 seconds. No automatic retry."), [])
             result = self.colab.start(value)
             if result == "started":
                 name = value[0].lower()
@@ -355,6 +372,9 @@ class Manager:
                           + f"\ncolab-setup --session {name} --telegram-setup --foreground --drive --telegram-lang {self.lang}")
             elif result == "existing":
                 self.show(tr("同名或同型号机器已在运行，未重复开机。", "Name or GPU already running. No new VM requested."))
+            elif result == "timeout":
+                self.show(tr("申请超时，未重试。Google 可能已经收到申请，请先点「运行中」核对。",
+                             "Request timed out. No retry. Check Sessions first because Google may have received it."))
             elif result == "capacity":
                 self.show(tr("请先查运行中的会话。若没有目标 GPU，可在 Colab 网页选卡，再用 VPS 控制台连接。",
                              "Check running sessions first. You can also select a GPU in Colab and connect from the VPS.")
@@ -557,6 +577,7 @@ def main():
     mode.add_argument("--stop", action="store_true")
     mode.add_argument("--panel", action="store_true")
     mode.add_argument("--summary", action="store_true")
+    mode.add_argument("--login", action="store_true")
     parser.add_argument("--background", action="store_true")
     parser.add_argument("--ready-fd", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--lang", choices=("zh", "en"), default="zh")
@@ -567,6 +588,10 @@ def main():
         return print(localized(args.lang, *STATUS[manager_state()]))
     if args.panel:
         return manager_panel(args.lang)
+    if args.login:
+        from colab_cli.common import state
+
+        return check_google_login(Colab(state), args.lang)
     CONFIG.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     if args.background and args.ready_fd is None:
         return launch_background()
@@ -593,7 +618,7 @@ def main():
         from colab_cli.common import state
 
         backend = Colab(state)
-        print("请登录有 Colab 权益的个人账号 / Sign in with the account that has your Colab benefits.", flush=True)
+        print("正在检查 Colab 登录… / Checking Colab sign-in…", flush=True)
         check_google_login(backend, args.lang)
         if args.setup:
             save_config(config)

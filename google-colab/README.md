@@ -73,6 +73,15 @@ colab-setup
 
 如果误把登录网址粘回终端，新版会提示重新输入。遇到 `InvalidGrantError` 或授权码已失效，按提示回车获取新链接，重新在浏览器授权即可。旧版已退回命令行时，先按第 1 步更新，再从控制台重新启动绑定。
 
+**反复要求 Google 授权时，先看终端提示。**
+
+- **Colab 登录**　[官方 CLI 默认使用系统钥匙串](https://github.com/googlecolab/google-colab-cli/blob/main/docs/01_session_management.md)。Linux VPS 没有可用钥匙串时，`colab-setup` 会为当前系统用户加密保存登录凭据。升级后可能需要再授权一次。之后在同一台 VPS 用同一用户启动管理机器人或使用控制台，可复用登录，过期的访问令牌由 CLI 尝试刷新。若 Google 撤销授权、刷新令牌失效或更换了系统用户，仍需重新登录。
+- **Google Drive 挂载**　脚本会先检查当前会话是否已挂载。新虚拟机首次访问 Drive 时，[Google 可能要求单独授权](https://research.google.com/colaboratory/faq.html?hl=en)。不使用 Drive 时在聊天机器人菜单选「跳过 Google Drive」。
+
+VPS 的加密缓存仅用于 `colab-setup` 及其子进程，不改系统钥匙串配置。在另一个终端单独运行 `colab` 仍可能要求登录。可以通过控制台的「6 算力用量」或 Telegram 的「算力余额」查看状态。
+
+缓存文件 `~/.config/google-colab/auth/colab.enc` 与本地密钥 `~/.local/share/google-colab-auth/key` 的权限为 `600`，各自所在目录为 `700`。两者均留在 VPS。能读取两者的人也能使用你的登录凭据，请保护该系统账号，不要复制到 Drive 或发送给别人。退出登录时先停止管理机器人，再执行 `colab-setup --logout` 清除 CLI 的本地登录和连接令牌。此操作不会关机，也不会撤销 Google 账号的应用授权。
+
 也可以用快捷命令直接绑定。加 `--telegram-lang both` 可启用双语管理菜单。
 
 ```bash
@@ -85,7 +94,7 @@ colab-setup --manager-setup --background
 
 | 私聊菜单 | 操作 |
 | --- | --- |
-| 选 GPU 开机 | 选 T4、L4、A100、G4 或 H100，核对个人 Colab 余额，再点「确认开机」。T4 和 A100 可选 High-RAM。开机后会消耗 Colab 计算单元。已有同名或同型号机器时不会再申请 |
+| 选 GPU 开机 | 选 T4、L4、A100、G4 或 H100，核对个人 Colab 余额，再点「确认开机」。T4 和 A100 可选 High-RAM。开机后会消耗 Colab 计算单元。已有同名或同型号机器时不会再申请。每次确认只申请一次，最多等待 90 秒，超时后请先查「运行中」 |
 | 运行中 | 从 Colab 查询在用的会话、硬件和内存规格，`?` 表示 VPS 尚未登记会话名 |
 | 算力余额 | 查询账号剩余计算单元、每小时用量和当前机器数 |
 | 选择关机 | 先核对备份，再选中一台并点「确认关机」。**关机会清空这台虚拟机的磁盘**，管理机器人不会自动备份 |
@@ -115,7 +124,7 @@ tail -n 50 ~/.config/google-colab/manager.log
 - **更新**　重新执行第 1 步，然后打开新控制台，选择「管理机器人 → 重启管理机器人」。若旧版仍在前台且无法通过菜单停止，可在原终端按 `Ctrl+C` 停止，再从面板启动。
 - **从旧版迁移**　新版控制台与管理机器人忽略旧的 `cloud-project` 文件、`COLAB_CLOUD_PROJECT` 和 gcloud 默认项目，无需删除原配置。底层工具 `alloc.py` 保留手动指定 `--project` 的旧版 Colab 公开接口，控制台和机器人都不会传此参数，也不会自动启用 Cloud API。
 - **改绑定**　先停止管理进程，再选「修改绑定并后台启动」。令牌和管理员 ID 保存在 `~/.config/google-colab/manager.json`（权限 `600`），不会同步到 Colab 或 Drive。
-- **VPS 重启后**　选「沿用配置后台启动」。没有可用系统钥匙串时可能需要再次授权 Google。
+- **VPS 重启后**　选「沿用配置后台启动」，使用同一 VPS 用户的 Colab 登录。更新旧版后，若此前没能保存登录，首次重启还需完成一次授权。
 
 #### 在 VPS 上配置 Hermes 聊天机器人（可选）
 
@@ -537,6 +546,10 @@ Qwen3 会再生成一个关掉推理的编程模型，避免思考文字混进�
 
 ### A100 开机排查
 
+**所有 GPU 的申请都有限时。** Telegram 和非交互命令每次只申请一次。终端首次申请失败后，直接回车或输入 `0` 退出。输入 `1` 立即再试一次，`2` 每隔 30 秒自动重试，`3` 重新选卡。每轮含首次最多申请 3 次，5 分钟后不再提交，换卡不重置次数。按 Ctrl+C 可以提前停止。
+
+单次申请最多等 90 秒。若请求超时，终端返回 `124` 并停止重试，Telegram 会提示核对会话。请求可能已经送达 Google，先查「运行中」或「6 算力用量」，确认没有新机器再尝试。终端可用 `COLAB_SETUP_ALLOCATE_TIMEOUT=60 colab-setup` 缩短单次等待时间（1 至 90 秒）。
+
 如果 CLI 返回 HTTP 503，先查「运行中」或 `colab sessions`，避免重复申请。没有目标 GPU 时，可在 [Colab 网页](https://colab.research.google.com/) 用同一账号选择 A100 并连接，再回到 VPS 运行 `colab-setup`，选「会话管理」或「聊天机器人」连接[网页已开的机器](#在网页开好机器后从-mac-连接)。这个过程无需更改 Cloud 结算设置。
 
 如果标准版能开、高内存版报错，先用 `colab sessions` 查看当前会话。两种规格分别显示为 `Shape: Standard` 和 `Shape: High-RAM`。没有同名会话时，可在 Mac 上申请高内存版并启动 Hermes。
@@ -545,7 +558,7 @@ Qwen3 会再生成一个关掉推理的编程模型，避免思考文字混进�
 colab-setup --gpu A100 --high-mem --drive
 ```
 
-- **`NO_RUNTIMES`** 表示 Google 在这次申请中没有分配到机器。即使账号[具备申请资格](https://developers.google.com/colab/api/reference/rest/v1beta/runtimespecs/list)，依然可能超时。在交互终端输入 `1` 立即重试同一规格，`2` 每 30 秒重试，`3` 重新选择 GPU 或内存规格，`0` 退出。脚本不会自行换卡。循环中可按 Ctrl+C 停止。非交互调用收到 `NO_RUNTIMES` 时返回退出码 3。
+- **`NO_RUNTIMES`** 表示 Google 在这次申请中没有分配到机器。即使账号[具备申请资格](https://developers.google.com/colab/api/reference/rest/v1beta/runtimespecs/list)，依然可能没有余量。脚本不会自行换卡。非交互调用收到 `NO_RUNTIMES` 时返回退出码 3。
 - **规格不符** 时先核对正在消耗额度的机器。脚本不会在不匹配的机器上自动安装模型或挂载 Drive。直接用 `--session a100` 可连接已有会话。
 - **`TOO_MANY_ACTIVE_RUNTIMES`** 表示运行中的会话数量达到上限。直接回车会退出。选择停止列表中所有机器会清空它们的本地磁盘，请先确认已备份。
 

@@ -84,7 +84,7 @@ COLAB_BIN="${COLAB:-${HOME}/.local/bin/colab}"
 copy_colab_files() {
     local src="$1" dest="$2" mode="${3:-optional}" file
     mkdir -p "$dest"
-    for file in lib.sh setup.sh init.sh code.sh remote-init.sh alloc.py kernel_gateway.py telegram_manager.py \
+    for file in lib.sh setup.sh init.sh code.sh remote-init.sh alloc.py colab_keyring.py kernel_gateway.py telegram_manager.py \
                 hermes.sh hermes_colab.py hermes_drive.py telegram_roles.py menu.py bot.sh bot.py README.md; do
         if [[ -f "$src/$file" && ! -L "$src/$file" ]]; then
             cp "$src/$file" "$dest/$file"
@@ -162,6 +162,7 @@ need_colab() {
         err "$(t colab_run_setup)"
         exit 1
     fi
+    configure_colab_keyring
 }
 
 # macOS 11 x86_64：新版 cryptography 没有 Intel wheel，pyarrow 16+ 一导入就崩。
@@ -270,7 +271,7 @@ install_colab_cli() {
         # 先钉住，避免装 CLI 时拉到没有 wheel 的新版本。
         "$pip" -m pip install 'cryptography==46.0.3' 'pyarrow==15.0.2'
     fi
-    "$pip" -m pip install google-colab-cli
+    "$pip" -m pip install google-colab-cli cryptography
     if colab_needs_pins; then
         "$pip" -m pip install 'cryptography==46.0.3' 'pyarrow==15.0.2'
     fi
@@ -282,6 +283,21 @@ install_colab_cli() {
         exit 1
     fi
     ok "$(t cli_installed "$("$COLAB_BIN" version 2>/dev/null | tr -d '\r')")"
+}
+
+# 无桌面钥匙串的 Linux VPS 只给本脚本及其子进程指定后端，不改系统配置。
+configure_colab_keyring() {
+    [[ "$(uname -s)" == Linux && -z "${PYTHON_KEYRING_BACKEND:-}" ]] || return 0
+    local py module_dir backend
+    module_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+    [[ -f "$module_dir/colab_keyring.py" ]] || return 0
+    py=$(colab_python)
+    if [[ ! -f "$HOME/.config/google-colab/auth/colab.enc" ]]; then
+        backend=$("$py" -c 'import keyring; print(type(keyring.get_keyring()).__module__)' 2>/dev/null) || return 0
+        [[ "$backend" == keyring.backends.fail ]] || return 0
+    fi
+    export PYTHONPATH="$module_dir${PYTHONPATH:+:$PYTHONPATH}"
+    export PYTHON_KEYRING_BACKEND=colab_keyring.ColabKeyring
 }
 
 # 只判断钥匙串里的令牌能不能用，不弹出登录。0 表示已经登录。
@@ -335,8 +351,12 @@ PY
 
 ensure_colab_login() {
     local email
+    if [[ "${PYTHON_KEYRING_BACKEND:-}" == colab_keyring.ColabKeyring ]]; then
+        "$(colab_python)" "$DIR/telegram_manager.py" --login --lang "$UI_LANG"
+        return
+    fi
     if colab_token_valid; then
-        email=$("$COLAB_BIN" whoami 2>/dev/null | awk -F: '/^Email:/ {gsub(/^[ \t]+/, "", $2); print $2; exit}')
+        email=$("$COLAB_BIN" whoami </dev/null 2>/dev/null | awk -F: '/^Email:/ {gsub(/^[ \t]+/, "", $2); print $2; exit}') || email=""
         if [[ -n "$email" && "$email" != *unavailable* ]]; then
             ok "$(t logged_in "$email")"
             return 0
@@ -361,6 +381,7 @@ ensure_colab_cli() {
         info "$(t cli_install_start)"
         install_colab_cli
     fi
+    configure_colab_keyring
 }
 
 ensure_colab() {

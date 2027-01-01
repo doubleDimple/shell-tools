@@ -1,14 +1,57 @@
 #!/usr/bin/env python3
 # 终端和管理机器人使用登录账号的普通 Colab 会话，沿用官方 colab new 的申请方式。
 import argparse
+import copy
 import json
 import os
 import sys
+import threading
 import time
 import uuid
+from concurrent.futures import Future
 from datetime import datetime
 
 API = "https://colaboratory.googleapis.com/v1beta/"
+ALLOCATION_SECONDS = 90
+
+
+class AllocationSession:
+    """One deadline for the CLI's initial GET, the assignment POST and verification."""
+
+    def __init__(self, session, deadline):
+        self.session = session
+        self.deadline = deadline
+
+    def request(self, *args, **kwargs):
+        from requests.exceptions import Timeout
+
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        kwargs["timeout"] = min(remaining, kwargs.get("timeout") or remaining)
+        result = Future()
+
+        # Socket timeouts alone do not bound DNS or a slow response. Only the current
+        # request may finish late. The CLI cannot issue a subsequent POST on its own.
+        def send():
+            try:
+                if time.monotonic() >= self.deadline:
+                    raise TimeoutError
+                result.set_result(self.session.request(*args, **kwargs))
+            except Timeout:
+                result.set_exception(TimeoutError())
+            except Exception as exc:  # noqa: BLE001
+                result.set_exception(exc)
+
+        threading.Thread(target=send, daemon=True).start()
+        return result.result(timeout=remaining)
+
+
+def allocation_client(client):
+    # 只在本次开机期间限时，管理机器人查询余额和关机继续使用原来的登录会话。
+    limited = copy.copy(client)
+    limited.session = AllocationSession(client.session, time.monotonic() + ALLOCATION_SECONDS)
+    return limited
 
 
 def say(text):
@@ -158,7 +201,7 @@ def tunnel_endpoint(url):
     return ""
 
 
-def attach(endpoint, name, lang, *, created=False):
+def attach(endpoint, name, lang, *, created=False, client=None):
     """Register one listed runtime locally. Never allocate or delete a VM."""
 
     def fail(zh, en):
@@ -176,7 +219,7 @@ def attach(endpoint, name, lang, *, created=False):
         for attempt in range(8 if created else 1):
             if attempt:
                 time.sleep(2)
-            active = state.client.list_assignments()
+            active = (client or state.client).list_assignments()
             assignment = next((a for a in active if a.endpoint == endpoint), None)
             if assignment is not None:
                 break
@@ -224,6 +267,8 @@ def attach(endpoint, name, lang, *, created=False):
             sessions[name] = session
             store._save_raw(handle, sessions)
         return 0
+    except TimeoutError:
+        return 124 if created else fail("读取会话超时，请检查已有机器。", "Session lookup timed out. Check active VMs.")
     except Exception:  # noqa: BLE001
         # SDK 异常可能包含整条响应，不能把代理令牌写入日志。
         return fail(
@@ -232,7 +277,7 @@ def attach(endpoint, name, lang, *, created=False):
         )
 
 
-def create_personal(gpu, session_name, high_mem, lang):
+def create_personal(gpu, session_name, high_mem, lang, *, client=None):
     """Use the signed-in Colab CLI client. Never switch to a Cloud project on errors."""
     from colab_cli.client import ColabRequestError, TooManyAssignmentsError
     from colab_cli.commands.session import resolve_runtime_options
@@ -242,15 +287,21 @@ def create_personal(gpu, session_name, high_mem, lang):
     state.use_public_api = False
     variant, accelerator, shape = resolve_runtime_options(gpu=gpu, high_mem=high_mem)
     say(f"[colab] Creating session '{session_name}' · Colab {gpu}")
+    if client is None:
+        client = allocation_client(state.client)
     try:
-        result = state.client.assign(uuid.uuid4(), variant=variant, accelerator=accelerator, shape=shape)
+        result = client.assign(uuid.uuid4(), variant=variant, accelerator=accelerator, shape=shape)
+    except TimeoutError:
+        return 124
     except TooManyAssignmentsError:
         say("[colab] Check Colab sessions, compute units and availability." if lang == "en" else
             "[colab] Colab 暂时拒绝申请，请检查已有会话、计算单元和显卡余量。")
         return 1
     except ColabRequestError as exc:
         code = get_status_code(exc)
-        if code in (502, 503, 504):
+        if code == 504:
+            return 124
+        if code in (502, 503):
             say(early_stop_line(gpu, lang, f"HTTP {code}", high_mem))
             say("[colab] Check active sessions first. You can also connect to a GPU started at https://colab.research.google.com/"
                 if lang == "en" else
@@ -266,7 +317,10 @@ def create_personal(gpu, session_name, high_mem, lang):
         return 1
 
     # 只登记服务端返回的准确地址。规格、连接信息以实际分配为准。
-    if attach(result.endpoint, session_name, lang, created=True):
+    status = attach(result.endpoint, session_name, lang, created=True, client=client)
+    if status == 124:
+        return 124
+    if status:
         say("[colab] Colab may have started a VM. Check colab sessions." if lang == "en" else
             "[colab] Colab 可能已分配机器，请先用 colab sessions 检查。")
         return 1

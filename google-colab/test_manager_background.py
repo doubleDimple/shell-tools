@@ -24,6 +24,12 @@ def offline(*args, **kwargs):
 
 socket.socket.connect = offline
 
+if os.environ.get('HEADLESS_TEST'):
+    import keyring
+    from keyring.backends.fail import Keyring
+    if not os.environ.get('PYTHON_KEYRING_BACKEND'):
+        keyring.set_keyring(Keyring())
+
 def request(req, *args, **kwargs):
     method = req.full_url.split('/')[-1]
     payload = json.loads(req.data)
@@ -49,12 +55,19 @@ sys.modules['colab_cli'] = types.SimpleNamespace(auth=auth)
 sys.modules['oauthlib.oauth2'] = types.SimpleNamespace(InvalidGrantError=InvalidGrantError)
 
 def sessions():
+    if os.environ.get('HEADLESS_TEST'):
+        if keyring.get_password('google-colab-cli', 'oauth_token') == 'mock-refresh-secret':
+            return []
+        if not os.environ.get('ASK_LOGIN'):
+            raise AssertionError('Asked to log in again')
     if os.environ.get('ASK_LOGIN'):
         code = auth.input('Enter the authorization code: ')
         if code == 'expired':
             raise InvalidGrantError()
         if code != 'test-code':
             raise AssertionError("Unexpected code submitted")
+        if os.environ.get('HEADLESS_TEST'):
+            keyring.set_password('google-colab-cli', 'oauth_token', 'mock-refresh-secret')
     return []
 
 state = types.SimpleNamespace(client=types.SimpleNamespace(list_assignments=sessions),
@@ -81,6 +94,7 @@ class BackgroundTests(unittest.TestCase):
         interpreter.chmod(0o700)
         (bin_dir / "python3").symlink_to(interpreter)
         self.env = dict(os.environ, HOME=str(self.home), PYTHONPATH=str(self.home),
+                        PYTHON_KEYRING_BACKEND="keyring.backends.null.Keyring",
                         COLAB_CLOUD_PROJECT="test-project", COLAB=str(cli), TEST_PYTHON=sys.executable,
                         PATH=f"{bin_dir}:/usr/bin:/bin", TMPDIR=str(self.home), COLAB_SETUP_SNAPSHOT="")
         self.cmd = ["colab-setup"]
@@ -160,6 +174,25 @@ class BackgroundTests(unittest.TestCase):
                 self.assertNotIn(b"fake-token", output)
         finally:
             os.close(terminal)
+
+    def test_headless_credentials_survive_restart_and_do_not_leak(self):
+        self.env.pop("PYTHON_KEYRING_BACKEND")
+        self.env["HEADLESS_TEST"] = "1"
+        system = self.home / "bin/uname"
+        system.write_text("#!/bin/sh\necho Linux\n")
+        system.chmod(0o700)
+        self.bind_in_terminal()
+        token = self.home / ".config/google-colab/auth/colab.enc"
+        key = self.home / ".local/share/google-colab-auth/key"
+        for file in (token, key):
+            self.assertEqual(file.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(file.parent.stat().st_mode & 0o777, 0o700)
+            self.assertNotIn(b"mock-refresh-secret", file.read_bytes())
+        self.assertIn("Manager stopped", self.run_cli("--manager-stop").stdout)
+        started = self.run_cli("--manager", "--background")
+        self.assertIn("running in background", started.stdout)
+        self.assertNotIn("mock-refresh-secret", started.stdout + started.stderr)
+        self.assertNotIn("mock-refresh-secret", (self.home / ".config/google-colab/manager.log").read_text())
 
     def test_panel_does_not_login_to_browse_or_cancel(self):
         text = self.panel(b"1\n1\nq\nq\nq\n", "--lang", "en")
