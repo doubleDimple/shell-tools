@@ -250,3 +250,88 @@ class AllocationTests(unittest.TestCase):
             self.assertEqual(self.allocate([alloc.ApiError(403, "disabled", "SERVICE_DISABLED")]), 1)
             self.assertEqual(self.api.call_count, 1)
             command.assert_not_called()
+
+
+class DiagnosticsAndNetworkTests(unittest.TestCase):
+    def test_proxy_validation_and_ipv4_toggle(self):
+        self.assertEqual(alloc.validate_proxy_url("  socks5h://127.0.0.1:1080 "), "socks5h://127.0.0.1:1080")
+        self.assertEqual(alloc.validate_proxy_url(""), "")
+        for bad in ("ftp://127.0.0.1:8080", "http://127.0.0.1", "http://127.0.0.1:8080/path", "http://a b:80"):
+            with self.assertRaises(ValueError):
+                alloc.validate_proxy_url(bad)
+        with patch.dict(os.environ, {}, clear=False):
+            alloc.apply_network_settings("http://127.0.0.1:7890", ipv4_only=True)
+            self.assertEqual(os.environ["HTTPS_PROXY"], "http://127.0.0.1:7890")
+            import socket
+            import urllib3.util.connection as urllib3_conn
+
+            self.assertEqual(urllib3_conn.allowed_gai_family(), socket.AF_INET)
+            alloc.apply_network_settings("", ipv4_only=False)
+            self.assertNotIn("HTTPS_PROXY", os.environ)
+
+    def test_suggest_session_name_avoids_collisions(self):
+        self.assertEqual(alloc.suggest_session_name("A100", set(), "m-s-abcdef123456"), "a100")
+        self.assertEqual(alloc.suggest_session_name("A100", {"a100"}, "m-s-abcdef123456"), "a100-ef123456")
+
+    def test_denylisted_fast503_and_late_reconciliation(self):
+        class FakeErr(Exception):
+            def __init__(self, body=""):
+                self.response_body = body
+
+        err_5 = FakeErr(")]}'\n" + '{"outcome": 5, "token": "secret"}')
+        d5 = alloc.diagnose_assign_error(err_5, code=503, elapsed=0.4)
+        self.assertEqual(d5["kind"], "denylisted")
+        self.assertEqual(d5["outcome"], 5)
+
+        d_fast = alloc.diagnose_assign_error(FakeErr(""), code=503, elapsed=1.2)
+        self.assertEqual(d_fast["kind"], "fast_503")
+        d_slow = alloc.diagnose_assign_error(FakeErr(""), code=503, elapsed=30.3)
+        self.assertEqual(d_slow["kind"], "capacity")
+
+        class FakeValidationErr(Exception):
+            @staticmethod
+            def errors():
+                return [{"input": {"outcome": 5, "secret": "hidden"}}]
+
+        self.assertEqual(alloc.diagnose_unexpected_exception(FakeValidationErr())["kind"], "denylisted")
+
+        # Late 503 after >=20s reconciles via _get_assignment with the same nbh without re-POSTing.
+        proxy = SimpleNamespace(token="tok", url="https://vm.example/", token_expires_in_seconds=900,
+                                expires_at=lambda: "exp")
+        assigned = SimpleNamespace(
+            endpoint="recovered-ep",
+            runtime_proxy_info=proxy,
+            accelerator=SimpleNamespace(value="T4"),
+            variant=SimpleNamespace(name="GPU"),
+            machine_shape=SimpleNamespace(name="STANDARD"),
+        )
+        client = Mock()
+        client.assign.side_effect = FakeErr("gateway timeout")
+        client._get_assignment.return_value = assigned
+        client.list_assignments.return_value = [assigned]
+        state = Mock(client=client)
+        state.store._lock_exclusive.return_value = nullcontext(io.StringIO())
+        state.store._load_raw.return_value = {}
+        modules = {
+            "colab_cli.common": SimpleNamespace(state=state),
+            "colab_cli.state": SimpleNamespace(SessionState=SimpleNamespace),
+            "colab_cli.commands.session": SimpleNamespace(resolve_runtime_options=lambda **kw: ("GPU", "T4", "STANDARD")),
+            "colab_cli.client": SimpleNamespace(ColabRequestError=FakeErr, TooManyAssignmentsError=RuntimeError),
+            "colab_cli.utils": SimpleNamespace(get_status_code=lambda exc: 503),
+        }
+        diag = {}
+        clock = Mock(side_effect=[100.0, 130.5, 130.6])
+        with (
+            patch.dict(sys.modules, modules),
+            patch.object(alloc.time, "monotonic", clock),
+            redirect_stdout(io.StringIO()),
+        ):
+            status = alloc.create_personal("T4", "t4", False, "zh", client=client, diagnosis=diag)
+        self.assertEqual(status, 0)
+        self.assertEqual(diag["kind"], "ok")
+        client._get_assignment.assert_called_once()
+        self.assertEqual(client.assign.call_args.args[0], client._get_assignment.call_args.args[0])
+
+
+if __name__ == "__main__":
+    unittest.main()

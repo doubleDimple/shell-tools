@@ -160,3 +160,58 @@ class CellTests(unittest.TestCase):
         self.assertEqual(requests.count("/api/show"), 2)
         self.constructor.assert_called_with(self.proxy.url, self.proxy.token)
         self.assertEqual(self.runtime.stop.call_args_list, [call(shutdown_kernel=True)] * 4)
+
+
+class ActionTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        p = patch.object(vm, "LOCK_FILE", str(self.root / "action.lock"))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_redaction_strips_bot_and_proxy_tokens(self):
+        raw = "url=https://api.telegram.org/bot123456:ABCDEF_secret_token_12345/getMe colab-runtime-proxy-token=xyz987"
+        cleaned = vm.redact_text(raw)
+        self.assertNotIn("ABCDEF_secret_token_12345", cleaned)
+        self.assertNotIn("xyz987", cleaned)
+
+    def test_custom_install_delete_and_hermes_bundle_validation(self):
+        self.assertEqual(vm.run_action("install_custom", {"tag": "bad;rm -rf /"})["status"], "invalid")
+        self.assertEqual(vm.run_action("install_custom", {"tag": "model:cloud"})["status"], "invalid")
+        with patch.object(vm, "ollama", side_effect=[
+            {"models": []},
+            {"status": "success"},
+            {"models": [{"name": "phi4:latest"}]},
+            {"details": {}},
+        ]):
+            res = vm.run_action("install_custom", {"tag": "phi4"})
+            self.assertEqual(res, {"status": "installed", "tag": "phi4:latest"})
+
+        deleted = []
+        with (
+            patch.object(vm, "ollama", return_value={"models": [
+                {"name": "phi4:latest"},
+                {"name": "colab-hermes-phi4-latest-64k:abc123"},
+            ]}),
+            patch.object(vm, "_ollama_delete", side_effect=deleted.append),
+        ):
+            self.assertEqual(vm.run_action("delete_model", {"tag": "phi4:latest"})["status"], "deleted")
+        self.assertEqual(deleted, ["phi4:latest", "colab-hermes-phi4-latest-64k:abc123"])
+
+        with self.assertRaises(ValueError):
+            vm._validate_hermes_args(["--unknown"])
+        bundle = {name: "#!/bin/sh\nexit 0\n" for name in vm.ALLOWED_BUNDLE_FILES}
+        with patch.dict(os.environ, HOME=str(self.root)):
+            out = vm.run_action("hermes_run", {
+                "bundle": bundle,
+                "args": ["--lang", "zh", "--profile", "default", "--no-launch"],
+                "env": {"TG_BOT_TOKEN": "888888:secret_bot_token_value_12345"},
+            })
+            self.assertEqual(out["status"], "ok")
+            self.assertTrue((self.root / ".config/google-colab/agent/hermes.sh").is_file())
+
+
+if __name__ == "__main__":
+    unittest.main()

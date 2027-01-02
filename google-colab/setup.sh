@@ -17,7 +17,13 @@ export COLAB_CLI_PUBLIC_API=0 COLAB_CLI_ASSIGN_RETRIES=0
 export COLAB_CLI_REQUEST_TIMEOUT="${COLAB_CLI_REQUEST_TIMEOUT:-60}"
 
 ensure_proxy() {
-    if nc -z -G 1 127.0.0.1 7897 >/dev/null 2>&1; then
+    if [[ -n "${COLAB_PROXY:-}" ]]; then
+        export http_proxy="$COLAB_PROXY" https_proxy="$COLAB_PROXY"
+        export HTTP_PROXY="$COLAB_PROXY" HTTPS_PROXY="$COLAB_PROXY"
+        export ALL_PROXY="$COLAB_PROXY" all_proxy="$COLAB_PROXY"
+    elif [[ -n "${HTTPS_PROXY:-${https_proxy:-${ALL_PROXY:-${all_proxy:-}}}}" ]]; then
+        :
+    elif nc -z -G 1 127.0.0.1 7897 >/dev/null 2>&1; then
         export http_proxy=http://127.0.0.1:7897 https_proxy=http://127.0.0.1:7897
         export HTTP_PROXY=http://127.0.0.1:7897 HTTPS_PROXY=http://127.0.0.1:7897
         export ALL_PROXY=socks5h://127.0.0.1:7897 all_proxy=socks5h://127.0.0.1:7897
@@ -846,7 +852,7 @@ mount_drive() (
             reason=$(localize '未检测到 MyDrive，授权可能已超时。' 'MyDrive not found. Authorization may have timed out.')
             break
         else
-            reason=$(localize "Drive 挂载失败（退出码 $status）。" "Drive mount failed (exit $status).")
+            reason=$(localize "Drive 挂载失败（退出码 ${status}）。" "Drive mount failed (exit ${status}).")
             break
         fi
         if [[ "$attempt" == 1 ]]; then

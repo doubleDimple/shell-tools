@@ -4,15 +4,131 @@ import argparse
 import copy
 import json
 import os
+import re
+import socket
 import sys
 import threading
 import time
 import uuid
 from concurrent.futures import Future
 from datetime import datetime
+from urllib.parse import urlparse
 
 API = "https://colaboratory.googleapis.com/v1beta/"
 ALLOCATION_SECONDS = 90
+XSSI_PREFIX = ")]}'\n"
+_ORIGINAL_GAI_FAMILY = None
+
+
+def validate_proxy_url(raw):
+    """Validate an HTTP/HTTPS/SOCKS5 proxy URL without exposing or accepting unsafe strings."""
+    value = (raw or "").strip()
+    if not value:
+        return ""
+    if any(ch.isspace() for ch in value) or len(value) > 256:
+        raise ValueError("Invalid proxy URL")
+    parsed = urlparse(value)
+    if parsed.scheme not in ("http", "https", "socks5", "socks5h"):
+        raise ValueError("Unsupported proxy scheme")
+    if not parsed.hostname or not parsed.port or parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        raise ValueError("Expected scheme://host:port")
+    return value
+
+
+def apply_network_settings(proxy="", ipv4_only=False):
+    """Apply optional outbound proxy and IPv4-only socket resolution for this process."""
+    global _ORIGINAL_GAI_FAMILY
+    clean_proxy = validate_proxy_url(proxy)
+    keys = ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "all_proxy")
+    if clean_proxy:
+        for key in keys:
+            os.environ[key] = clean_proxy
+        os.environ["no_proxy"] = "127.0.0.1,localhost,::1"
+        os.environ["NO_PROXY"] = "127.0.0.1,localhost,::1"
+    else:
+        for key in keys:
+            os.environ.pop(key, None)
+    try:
+        import urllib3.util.connection as urllib3_conn
+
+        if _ORIGINAL_GAI_FAMILY is None:
+            _ORIGINAL_GAI_FAMILY = urllib3_conn.allowed_gai_family
+        urllib3_conn.allowed_gai_family = (lambda: socket.AF_INET) if ipv4_only else _ORIGINAL_GAI_FAMILY
+    except ImportError:
+        pass
+
+
+def suggest_session_name(gpu, existing_names=(), endpoint=""):
+    """Generate a local session name for an unassigned [?] runtime matching lib.sh."""
+    base = re.sub(r"[^a-z0-9_-]", "", (gpu or "vm").lower()) or "vm"
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,30}", base):
+        base = "vm"
+    taken = set(existing_names or ())
+    if base not in taken:
+        return base
+    suffix = re.sub(r"[^A-Za-z0-9]", "", endpoint or "")[-8:].lower() or uuid.uuid4().hex[:6]
+    candidate = f"{base}-{suffix}"
+    if candidate not in taken:
+        return candidate
+    return f"{base}-{uuid.uuid4().hex[:6]}"
+
+
+def _parse_xssi_json(raw):
+    if not isinstance(raw, str) or not raw.strip():
+        return {}
+    text = raw.strip()
+    if text.startswith(XSSI_PREFIX.strip()):
+        _, _, text = text.partition("\n")
+    try:
+        data = json.loads(text.strip())
+        return data if isinstance(data, dict) else {}
+    except ValueError:
+        return {}
+
+
+def diagnose_assign_error(exc, code=None, elapsed=0.0):
+    """Classify a Colab assignment failure safely without leaking tokens or raw bodies."""
+    body_raw = getattr(exc, "response_body", "") or ""
+    data = _parse_xssi_json(body_raw)
+    outcome = data.get("outcome") if isinstance(data.get("outcome"), int) else None
+    lowered = body_raw.lower() if isinstance(body_raw, str) else ""
+
+    if outcome == 5:
+        return {"kind": "denylisted", "code": code or 200, "outcome": 5, "elapsed": round(elapsed, 1)}
+    if "terms of service" in lowered:
+        return {"kind": "tos", "code": code or 403, "outcome": outcome, "elapsed": round(elapsed, 1)}
+    if code == 412:
+        return {"kind": "limit", "code": 412, "outcome": outcome, "elapsed": round(elapsed, 1)}
+    if code == 400:
+        return {"kind": "entitlement", "code": 400, "outcome": outcome, "elapsed": round(elapsed, 1)}
+    if code in (401, 403):
+        return {"kind": "auth_or_region", "code": code, "outcome": outcome, "elapsed": round(elapsed, 1)}
+    if code == 429:
+        return {"kind": "rate_limit", "code": 429, "outcome": outcome, "elapsed": round(elapsed, 1)}
+    if code == 504:
+        return {"kind": "timeout", "code": 504, "outcome": outcome, "elapsed": round(elapsed, 1)}
+    if code in (502, 503):
+        kind = "fast_503" if 0 < elapsed < 8.0 else "capacity"
+        return {"kind": kind, "code": code, "outcome": outcome, "elapsed": round(elapsed, 1)}
+    if outcome is not None:
+        return {"kind": "outcome_rejected", "code": code or 200, "outcome": outcome, "elapsed": round(elapsed, 1)}
+    return {"kind": "declined", "code": code, "outcome": outcome, "elapsed": round(elapsed, 1)}
+
+
+def diagnose_unexpected_exception(exc, elapsed=0.0):
+    """Extract safe outcome codes from pydantic ValidationError when HTTP 200 returns {'outcome': N}."""
+    errors_fn = getattr(exc, "errors", None)
+    if callable(errors_fn):
+        try:
+            for item in errors_fn():
+                inp = item.get("input") if isinstance(item, dict) else None
+                if isinstance(inp, dict) and isinstance(inp.get("outcome"), int):
+                    outcome = inp["outcome"]
+                    kind = "denylisted" if outcome == 5 else "outcome_rejected"
+                    return {"kind": kind, "code": 200, "outcome": outcome, "elapsed": round(elapsed, 1)}
+        except Exception:  # noqa: BLE001
+            pass
+    return {"kind": "unknown", "code": None, "outcome": None, "elapsed": round(elapsed, 1)}
 
 
 class AllocationSession:
@@ -277,40 +393,110 @@ def attach(endpoint, name, lang, *, created=False, client=None):
         )
 
 
-def create_personal(gpu, session_name, high_mem, lang, *, client=None):
+def create_personal(gpu, session_name, high_mem, lang, *, client=None, diagnosis=None):
     """Use the signed-in Colab CLI client. Never switch to a Cloud project on errors."""
     from colab_cli.client import ColabRequestError, TooManyAssignmentsError
     from colab_cli.commands.session import resolve_runtime_options
     from colab_cli.common import state
     from colab_cli.utils import get_status_code
 
+    def record(info):
+        if isinstance(diagnosis, dict):
+            diagnosis.update(info)
+
     state.use_public_api = False
     variant, accelerator, shape = resolve_runtime_options(gpu=gpu, high_mem=high_mem)
     say(f"[colab] Creating session '{session_name}' · Colab {gpu}")
     if client is None:
         client = allocation_client(state.client)
+    nbh = uuid.uuid4()
+    started = time.monotonic()
+
+    def reconcile_late_assignment():
+        getter = getattr(client, "_get_assignment", None)
+        if not callable(getter):
+            return None
+        try:
+            candidate = getter(nbh, variant=variant, accelerator=accelerator, shape=shape)
+        except Exception:  # noqa: BLE001
+            return None
+        if getattr(candidate, "endpoint", "") and getattr(candidate, "runtime_proxy_info", None):
+            return candidate
+        return None
+
+    result = None
     try:
-        result = client.assign(uuid.uuid4(), variant=variant, accelerator=accelerator, shape=shape)
+        result = client.assign(nbh, variant=variant, accelerator=accelerator, shape=shape)
     except TimeoutError:
+        elapsed = time.monotonic() - started
+        record({"kind": "timeout", "code": None, "outcome": None, "elapsed": round(elapsed, 1)})
         return 124
     except TooManyAssignmentsError:
+        elapsed = time.monotonic() - started
+        record({"kind": "limit", "code": 412, "outcome": None, "elapsed": round(elapsed, 1)})
         say("[colab] Check Colab sessions, compute units and availability." if lang == "en" else
             "[colab] Colab 暂时拒绝申请，请检查已有会话、计算单元和显卡余量。")
         return 1
     except ColabRequestError as exc:
+        elapsed = time.monotonic() - started
         code = get_status_code(exc)
-        if code == 504:
-            return 124
-        if code in (502, 503):
-            say(early_stop_line(gpu, lang, f"HTTP {code}", high_mem))
+        diag = diagnose_assign_error(exc, code=code, elapsed=elapsed)
+        record(diag)
+        if code in (502, 503, 504) and diag["kind"] != "denylisted" and elapsed >= 20.0:
+            result = reconcile_late_assignment()
+        if result is None:
+            if diag["kind"] == "denylisted":
+                say("[colab] Colab blocked this request (outcome=5: account or VPS IP/IPv6 restricted). "
+                    "Stop retrying; try Force IPv4 / proxy or open at https://colab.research.google.com/"
+                    if lang == "en" else
+                    "[colab] Colab 限制了本次申请（outcome=5：账号或当前 VPS 出口 IP/IPv6 受限）。"
+                    "请暂停自动重试，尝试开启强制 IPv4/代理，或在 https://colab.research.google.com/ 网页选卡后连接。")
+                return 1
+            if code == 504:
+                return 124
+            if code in (502, 503):
+                say(early_stop_line(gpu, lang, f"HTTP {code}", high_mem))
+                if diag["kind"] == "fast_503":
+                    say("[colab] Instant HTTP 503 on a VPS often means the VPS IP/IPv6 or region is restricted by Colab."
+                        if lang == "en" else
+                        "[colab] 请求被快速拒绝（HTTP 503）：若连 T4 也无法创建，通常是当前 VPS 机房 IP、IPv6 或所在地区受 Colab 限制。")
+                say("[colab] Check active sessions first. You can also connect to a GPU started at https://colab.research.google.com/"
+                    if lang == "en" else
+                    "[colab] 先查运行中的会话。也可在 https://colab.research.google.com/ 选卡，再从控制台连接已有机器。")
+                return 3
+            if diag["kind"] == "tos":
+                say("[colab] Open https://colab.research.google.com/ in a browser once to accept the Terms of Service."
+                    if lang == "en" else
+                    "[colab] 请先在浏览器打开 https://colab.research.google.com/ 同意 Colab 服务条款后再试。")
+                return 1
+            if diag["kind"] == "entitlement":
+                say(f"[colab] Colab rejected {gpu} (HTTP 400: tier/quota unavailable). Try T4 or check your Colab plan."
+                    if lang == "en" else
+                    f"[colab] 当前账号无权申请 {gpu}（HTTP 400），请改试 T4 或核对 Colab 订阅权益。")
+                return 1
+            if diag["kind"] == "auth_or_region":
+                say(f"[colab] Colab denied access (HTTP {code}). Check sign-in, Force IPv4/proxy or VPS region support."
+                    if lang == "en" else
+                    f"[colab] Colab 拒绝访问（HTTP {code}），请核对登录状态，或检查 VPS 所在地区/IPv6（建议开启强制 IPv4 或配置代理）。")
+                return 1
+            say(f"[colab] Colab declined the request (HTTP {code}). Check your account and GPU access."
+                if lang == "en" else f"[colab] Colab 拒绝了申请（HTTP {code}），请核对账号和 GPU 使用权限。")
+            return 1
+    except Exception as exc:  # noqa: BLE001
+        elapsed = time.monotonic() - started
+        diag = diagnose_unexpected_exception(exc, elapsed=elapsed)
+        record(diag)
+        if diag["kind"] == "denylisted":
+            say("[colab] Colab blocked this request (outcome=5: account or VPS IP/IPv6 restricted)."
+                if lang == "en" else
+                "[colab] Colab 限制了本次申请（outcome=5：账号或当前 VPS 出口 IP/IPv6 受限）。请暂停重试。")
+            return 1
+        if diag["kind"] == "outcome_rejected":
+            say(early_stop_line(gpu, lang, f"outcome={diag['outcome']}", high_mem))
             say("[colab] Check active sessions first. You can also connect to a GPU started at https://colab.research.google.com/"
                 if lang == "en" else
                 "[colab] 先查运行中的会话。也可在 https://colab.research.google.com/ 选卡，再从控制台连接已有机器。")
             return 3
-        say(f"[colab] Colab declined the request (HTTP {code}). Check your account and GPU access."
-            if lang == "en" else f"[colab] Colab 拒绝了申请（HTTP {code}），请核对账号和 GPU 使用权限。")
-        return 1
-    except Exception:  # noqa: BLE001
         # 超时等情况下服务端可能已经分配机器。不要重发请求或打印含令牌的异常。
         say("[colab] Allocation unconfirmed. Check colab sessions before retrying." if lang == "en" else
             "[colab] 未确认开机结果，请用 colab sessions 核对后再试。")
@@ -319,11 +505,14 @@ def create_personal(gpu, session_name, high_mem, lang, *, client=None):
     # 只登记服务端返回的准确地址。规格、连接信息以实际分配为准。
     status = attach(result.endpoint, session_name, lang, created=True, client=client)
     if status == 124:
+        record({"kind": "timeout", "code": None, "outcome": None, "elapsed": round(time.monotonic() - started, 1)})
         return 124
     if status:
+        record({"kind": "attach_failed", "code": None, "outcome": None, "elapsed": round(time.monotonic() - started, 1)})
         say("[colab] Colab may have started a VM. Check colab sessions." if lang == "en" else
             "[colab] Colab 可能已分配机器，请先用 colab sessions 检查。")
         return 1
+    record({"kind": "ok", "code": 200, "outcome": 0, "elapsed": round(time.monotonic() - started, 1)})
     say("[colab] Session READY.")
     return 0
 

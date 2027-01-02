@@ -138,8 +138,15 @@ ask_yn() {
 }
 
 setup_proxy() {
-    local http_url socks_url
-    if nc -z -G 1 127.0.0.1 7897 >/dev/null 2>&1; then
+    local http_url="" socks_url="" custom="${COLAB_PROXY:-}"
+    if [[ -n "$custom" ]]; then
+        http_url="$custom"
+        socks_url="$custom"
+    elif [[ -n "${HTTPS_PROXY:-${https_proxy:-${ALL_PROXY:-${all_proxy:-}}}}" ]]; then
+        export no_proxy="127.0.0.1,localhost,::1"
+        export NO_PROXY="127.0.0.1,localhost,::1"
+        return 0
+    elif nc -z -G 1 127.0.0.1 7897 >/dev/null 2>&1; then
         http_url="http://127.0.0.1:7897"
         socks_url="socks5h://127.0.0.1:7897"
     elif nc -z -G 1 127.0.0.1 10809 >/dev/null 2>&1; then

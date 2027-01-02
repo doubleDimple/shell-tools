@@ -384,5 +384,190 @@ class ConfigTests(unittest.TestCase):
         self.assertNotIn(CONFIG["token"], str(exc.exception))
 
 
+class FullFeatureMenuTests(unittest.TestCase):
+    def setUp(self):
+        self.backend = Mock()
+        self.backend.usage.return_value = (88.0, 9.59, 1)
+        self.backend.sessions.return_value = [VM]
+        self.backend.started_machine = VM
+        self.backend.last_diagnosis = {}
+        self.backend.models.return_value = {
+            "status": "info",
+            "memory": 40536,
+            "memory_used": 10240,
+            "disk": 75,
+            "models": ["qwen3.5:35b"],
+            "ollama": True,
+            "uptime": 3720,
+            "hermes_installed": True,
+            "hermes_model": "qwen3.5:35b",
+            "hermes_profile": "default",
+            "gateway_running": True,
+            "gateway_pid": 4321,
+            "drive_mounted": True,
+            "drive_snapshots": 2,
+            "drive_profiles": ["default"],
+        }
+        self.api = Mock(return_value={"message_id": 11})
+        self.manager = tm.Manager(self.api, 99, dict(CONFIG), self.backend)
+        self.pool = ThreadPoolExecutor(max_workers=1)
+        self.addCleanup(self.pool.shutdown)
+
+    def dispatch(self, update):
+        self.manager.handle(update, self.pool)
+        if self.manager.pending:
+            self.manager.pending.result(timeout=2)
+
+    def button(self, title):
+        rows = next(call.kwargs["reply_markup"]["inline_keyboard"]
+                    for call in reversed(self.api.call_args_list) if "reply_markup" in call.kwargs)
+        data = next(b["callback_data"] for row in rows for b in row if title in b["text"])
+        return {"callback_query": {"id": "cb", "from": {"id": 123}, "data": data,
+                                   "message": {"message_id": 11, "from": {"id": 99},
+                                               "chat": {"type": "private", "id": 123}}}}
+
+    def click(self, title):
+        self.dispatch(self.button(title))
+
+    def test_hermes_chat_bot_setup_and_kernel_launch_from_telegram(self):
+        self.dispatch(message("/menu"))
+        self.click("Hermes")
+        self.click("a100")
+        self.assertIn("PID 4321", self.api.call_args.kwargs["text"])
+        # 启动聊天机器人前未配置 chat_token，自动引导配置并校验不能与管理 Bot 相同。
+        self.click("启动/切换内核聊天机器人")
+        self.assertIn("独立的聊天 Bot Token", self.api.call_args.kwargs["text"])
+        self.click("设置聊天 Bot Token")
+        self.dispatch(message(CONFIG["token"]))
+        self.assertIn("与当前管理机器人相同", self.api.call_args.kwargs["text"])
+        # 重新输入合法的独立聊天 Bot Token，自动删除明文消息并保存。
+        self.dispatch(message("/menu"))
+        self.click("Hermes")
+        self.click("聊天机器人配置")
+        self.click("设置聊天 Bot Token")
+        fake_chat_bot = Mock(side_effect=lambda m, **kw: {"username": "hermes_chat_bot"} if m == "getMe" else {})
+        with patch.object(tm, "Telegram", return_value=fake_chat_bot):
+            self.dispatch(message("777:separate_chat_secret_token"))
+        self.assertTrue(any(c.args[0] == "deleteMessage" for c in self.api.call_args_list))
+        self.assertIn("@hermes_chat_bot", self.api.call_args.kwargs["text"])
+        self.assertNotIn("separate_chat_secret_token", str(self.api.call_args_list))
+
+        # 触发 Hermes + 内核聊天网关后台部署。
+        done = threading.Event()
+        self.backend.launch_hermes.return_value = {"status": "gateway_ready"}
+
+        def notify(method, **data):
+            if method == "sendMessage" and "已在 Colab 内核后台启动" in data.get("text", ""):
+                done.set()
+            return {"message_id": 11}
+
+        self.api.side_effect = notify
+        self.dispatch(message("/menu"))
+        self.click("Hermes")
+        self.click("a100")
+        self.click("启动/切换内核聊天机器人")
+        self.click("qwen3.5:35b")
+        self.click("确认执行")
+        self.assertTrue(done.wait(2))
+        self.backend.launch_hermes.assert_called_once()
+        self.assertTrue(self.backend.launch_hermes.call_args.kwargs["with_gateway"])
+
+    def test_drive_backup_before_stop_aborts_if_backup_fails(self):
+        self.dispatch(message("/menu"))
+        self.click("选择关机")
+        self.click("a100")
+        self.backend.drive_snapshot.return_value = {"status": "failed", "detail": "Drive offline"}
+        self.click("先备份 Hermes")
+        self.backend.stop.assert_not_called()
+        self.assertIn("取消关机", self.api.call_args.kwargs["text"])
+
+        self.dispatch(message("/menu"))
+        self.click("选择关机")
+        self.click("a100")
+        self.backend.drive_snapshot.return_value = {"status": "drive_backed_up"}
+        self.backend.stop.return_value = "stopped"
+        self.click("先备份 Hermes")
+        self.backend.stop.assert_called_once_with(VM)
+        self.assertIn("安全关机", self.api.call_args.kwargs["text"])
+
+    def test_drive_interactive_mount_approval_via_telegram_button(self):
+        self.backend.models.return_value["drive_mounted"] = False
+        prompted = threading.Event()
+        finished = threading.Event()
+
+        def fake_mount(target, on_auth_url):
+            approved = on_auth_url("https://accounts.google.com/o/oauth2/auth?client_id=test")
+            return {"status": "drive_mounted" if approved else "cancelled"}
+
+        def api_hook(method, **data):
+            text = data.get("text", "")
+            if method == "sendMessage" and "accounts.google.com" in text:
+                prompted.set()
+                return {"message_id": 55}
+            if method == "sendMessage" and "挂载成功" in text:
+                finished.set()
+            return {"message_id": 11}
+
+        self.api.side_effect = api_hook
+        self.backend.mount_drive.side_effect = fake_mount
+        self.dispatch(message("/menu"))
+        self.click("Google Drive")
+        self.click("a100")
+        self.click("挂载 Google Drive")
+        self.click("确认挂载")
+        self.assertTrue(prompted.wait(2))
+        auth_call = next(c for c in reversed(self.api.call_args_list)
+                         if "accounts.google.com" in c.kwargs.get("text", ""))
+        approve_data = auth_call.kwargs["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+        self.manager.handle({"callback_query": {
+            "id": "auth-cb",
+            "from": {"id": 123},
+            "data": approve_data,
+            "message": {"message_id": 55, "from": {"id": 99}, "chat": {"type": "private", "id": 123}},
+        }}, self.pool)
+        self.assertTrue(finished.wait(2))
+
+    def test_settings_ipv4_diagnostics_attach_and_denylisted_notice(self):
+        unnamed = tm.Machine("?", "hidden-ep", "A100", False)
+        named = tm.Machine("a100", "hidden-ep", "A100", False)
+        self.backend.sessions.return_value = [unnamed]
+        self.backend.attach_machine.return_value = named
+        self.dispatch(message("/sessions"))
+        self.click("? · A100")
+        self.click("登记本机会话名")
+        self.backend.attach_machine.assert_called_once_with(unnamed)
+
+        self.backend.diagnose_network.return_value = {
+            "family": "IPv6 preferred (dual-stack)",
+            "ipv4_only": False,
+            "proxy_enabled": False,
+            "proxy_scheme": "",
+            "tunnel_ok": True,
+            "latency_ms": 120,
+            "balance": 88.0,
+            "active_count": 1,
+            "last_diagnosis": {"kind": "fast_503", "code": 503, "outcome": None, "elapsed": 0.9},
+        }
+        self.dispatch(message("/menu"))
+        self.click("网络与设置")
+        self.click("连通性诊断")
+        self.assertIn("IPv6", self.api.call_args.kwargs["text"])
+        self.click("返回设置")
+        with patch.object(tm.alloc, "apply_network_settings") as apply_net:
+            self.click("开启强制 IPv4")
+            apply_net.assert_called_once_with("", True)
+        self.assertTrue(self.manager.config.get("ipv4_only"))
+
+        # Denylisted outcome=5 allocation surfaces explicit guidance instead of generic unknown.
+        self.backend.start.return_value = "unknown"
+        self.backend.last_diagnosis = {"kind": "denylisted", "code": 503, "outcome": 5, "elapsed": 0.5}
+        self.dispatch(message("/menu"))
+        self.click("选 GPU")
+        self.click("T4")
+        self.click("确认开机")
+        self.assertIn("outcome=5", self.api.call_args.kwargs["text"])
+        self.assertNotIn("hidden-ep", str(self.api.call_args_list))
+
+
 if __name__ == "__main__":
     unittest.main()
